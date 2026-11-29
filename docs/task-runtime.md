@@ -337,11 +337,14 @@ push can no longer succeed: the same request is revalidated against current main
 Prepared publication output remains fixed. A successful conditional push
 completes output and inbox publication immediately. Publish and finish return
 `authority_commit`, the original commit containing the accepted receipt.
-Execution grants, separate input acknowledgements, and deletion of recovery
+Task definition changes, execution grants, separate input acknowledgements, and deletion of recovery
 evidence require an authoritative record before a caller can act on them.
 The executor's normal pending-work check can retry its original finish if the
-same run still holds its slot. A later invocation with the
-same operation ID checks the authority branch. If its receipt is missing,
+same run still holds its slot. A new execution on the owning checkout can finish
+the same stopped worker from its saved result. For a one-time inbox send, the
+sender can submit the original message and operation ID again. A consumer can
+only process inputs visible to its checkout. Retrying an operation checks the
+authority branch. If its receipt is missing,
 it retries the original request under the same conditional-write rules.
 The branch must not be force-rewritten, and
 operation receipts must not be pruned by normal

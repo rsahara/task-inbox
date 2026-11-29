@@ -101,6 +101,35 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(result['next']['decisions'][0]['reason'], 'inbox_empty')
         self.assertFalse(result['needs_attention'])
 
+    def test_new_trigger_finishes_the_stopped_executor_after_repeated_missing_sends(self):
+        self.setup_tasks()
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        push = self.sa.push
+        def miss_finish(ref, candidate, expected, **kwargs):
+            if ref == self.sa.ref and candidate and self.git(self.a, 'show', '-s', '--format=%s', candidate).startswith('Task operation run-finish '):
+                return
+            return push(ref, candidate, expected, **kwargs)
+        with patch.object(lifecycle, 'execute', wraps=lifecycle.execute) as launch:
+            with patch.object(self.sa, 'push', side_effect=miss_finish), self.assertRaisesRegex(TaskError, 'Finish is still pending'):
+                self.execute('first')
+            self.assertEqual(execution.plan(self.sb, ['t'])['decisions'][0]['reason'], 'busy')
+            choice = execution.plan(self.sa, ['t'])['decisions'][0]
+            self.assertEqual(choice['reason'], 'finish_pending')
+            result = self.execute('new-trigger')
+        launch.assert_called_once()
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=choice['finish_run_id'], outcome='succeeded')])
+        self.assertEqual(result['next']['decisions'][0]['reason'], 'inbox_empty')
+
+    def test_pause_requires_durable_admission_control(self):
+        self.setup_tasks()
+        self.send()
+        with patch.object(self.sa, 'push', return_value=None), patch('time.sleep'), self.assertRaisesRegex(TaskError, 'readback failed'):
+            runtime.edit_task(self.sa, 'pause', 't', 1, status='paused')
+        self.assertEqual(runtime.load_task(self.sb.snapshot(), 't')[0]['status'], 'open')
+        runtime.edit_task(self.sa, 'pause', 't', 1, status='paused')
+        self.assertEqual(execution.plan(self.sb, ['t'])['decisions'][0]['reason'], 'paused')
+
     def test_recovery_superseding_an_unaccepted_finish_reports_the_actual_outcome(self):
         self.setup_tasks()
         main_io.migrate(self.sa, 'main-inbox', drained=True)

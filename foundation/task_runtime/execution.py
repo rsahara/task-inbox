@@ -87,6 +87,31 @@ def condition(store, program, snapshot, task, values):
     return dict(ready=value['ready'], reason=value['reason'])
 
 
+def stopped_result(store, snapshot, task_id, run_id):
+    """Find the owning executor's result without launching another worker."""
+    state = runtime.local_state(store, task_id, run_id)
+    marker = state.with_suffix('.execution.json')
+    try:
+        record = json.loads(marker.read_text())
+        local = json.loads(state.read_text())
+    except FileNotFoundError:
+        return None
+    workspace = Path(local['path'])
+    if workspace.name != 'work' or workspace.parent.parent.parent != store.local / 'executions':
+        return None
+    if record.get('phase') != 'exited' or record.get('exit_code') != 0:
+        return None
+    run = runtime.load_run(snapshot, task_id, run_id)[2]
+    claim = run.get('execution_claim') or {}
+    result = workspace.parent / 'result.json'
+    if (run['status'] == 'running' and record.get('run_id') == run_id
+            and record.get('generation') == local.get('generation') == run['generation']
+            and claim.get('launch_id') and claim['launch_id'] == record.get('launch_id')
+            and result.is_file()):
+        return result
+    return None
+
+
 def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None, used=()):
     task_ids = selected_tasks(task_ids)
     program = installed(store, condition_adapter, 'Condition adapter') if condition_adapter else None
@@ -99,7 +124,11 @@ def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None,
             raise TaskError('Inbox execution requires max_runners=1')
         values = inputs(store, snapshot, task_id, interface)
         ready, reason = False, 'manual_only'
-        if task['status'] != 'open' or task.get('archived_at'):
+        finish_run = next((slot['run_id'] for slot in active['slots'].values() if slot.get('run_id')
+                           and stopped_result(store, snapshot, task_id, slot['run_id'])), None)
+        if finish_run:
+            ready, reason = True, 'finish_pending'
+        elif task['status'] != 'open' or task.get('archived_at'):
             reason = 'paused'
         elif sum(bool(s.get('run_id')) for s in active['slots'].values()) >= task['execution']['max_runners']:
             reason = 'busy'
@@ -124,6 +153,8 @@ def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None,
         decisions.append(dict(task_id=task_id, ready=ready, reason=reason,
                               message_ids=values['message_ids'], ignored_message_ids=values['ignored_message_ids'],
                               signals=refs, interface=interface))
+        if finish_run:
+            decisions[-1]['finish_run_id'] = finish_run
     return dict(protocol=PROTOCOL, commit=snapshot.commit, decisions=decisions)
 
 
@@ -147,6 +178,8 @@ def select(store, execution_id, index, task_ids, *, condition_adapter, force, us
         decision = plan(store, task_ids, condition_adapter=condition_adapter,
                         force=force, snapshot=snapshot, used=used)
         target = next((d for d in decision['decisions'] if d['ready']), None)
+        if target and 'finish_run_id' in target:
+            return {}, dict(plan=decision, task_id=target['task_id'], run_id=target['finish_run_id'], finish_only=True)
         run_id = store.new_id(snapshot.commit, 'execute-', operation_prefix=None) if target else None
         return {}, dict(plan=decision, task_id=target['task_id'] if target else None, run_id=run_id)
 
@@ -201,36 +234,46 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
             if task_id is None:
                 reason = 'no_ready_task'
                 break
-            issued_at = choice['plan']['commit']
-            start_id, finish_id = 'start-' + run_id, 'finish-' + run_id
-            store.remember_allocation(run_id, issued_at, operation_prefix='start-')
-            lifetime.callback(store.issued_ids.pop, run_id, None)
-            store.bind_new_operation(finish_id, issued_at)
-
-            def recheck(snapshot):
-                decision = plan(store, [task_id], condition_adapter=checker,
-                                force=force and index == 0 and task_id == task_ids[0],
-                                used=used, snapshot=snapshot)['decisions'][0]
-                if not decision['ready']:
-                    raise TaskError('Execution admission changed: ' + decision['reason'])
-
-            try:
-                admitted = runtime.start(store, start_id, task_id, runner, run_id=run_id,
-                                         admission_check=recheck, admission_key=operation(execution_id, 'select', index),
-                                         completion_contract=contracts.get(task_id))
-            except TaskError as error:
-                if str(error).startswith('Execution admission changed: '):
-                    reason = str(error).split(': ', 1)[1]
+            finish_id = 'finish-' + run_id
+            if choice.get('finish_only'):
+                authority = store.snapshot()
+                current = runtime.load_run(authority, task_id, run_id)[2]
+                result_path = stopped_result(store, authority, task_id, run_id)
+                if current['status'] == 'running' and not result_path:
+                    reason, attention = 'execution_outcome_unknown', True
+                    steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
                     break
-                if str(error) != 'Task runner limit reached':
-                    raise
-                reason = 'busy'
-                break
-            # start releases its issuance bound. The selected run may already be retired.
-            store.issued_ids[run_id] = issued_at
-            current = runtime.load_run(store.snapshot(), task_id, run_id)[2]
-            if (current['generation'], current['runner_id']) != (admitted['generation'], admitted['runner_id']):
-                raise TaskError('Run ownership differs from the saved execution admission')
+            else:
+                issued_at = choice['plan']['commit']
+                start_id = 'start-' + run_id
+                store.remember_allocation(run_id, issued_at, operation_prefix='start-')
+                lifetime.callback(store.issued_ids.pop, run_id, None)
+                store.bind_new_operation(finish_id, issued_at)
+
+                def recheck(snapshot):
+                    decision = plan(store, [task_id], condition_adapter=checker,
+                                    force=force and index == 0 and task_id == task_ids[0],
+                                    used=used, snapshot=snapshot)['decisions'][0]
+                    if not decision['ready'] or decision.get('finish_run_id'):
+                        raise TaskError('Execution admission changed: ' + decision['reason'])
+
+                try:
+                    admitted = runtime.start(store, start_id, task_id, runner, run_id=run_id,
+                                             admission_check=recheck, admission_key=operation(execution_id, 'select', index),
+                                             completion_contract=contracts.get(task_id))
+                except TaskError as error:
+                    if str(error).startswith('Execution admission changed: '):
+                        reason = str(error).split(': ', 1)[1]
+                        break
+                    if str(error) != 'Task runner limit reached':
+                        raise
+                    reason = 'busy'
+                    break
+                # start releases its issuance bound. The selected run may already be retired.
+                store.issued_ids[run_id] = issued_at
+                current = runtime.load_run(store.snapshot(), task_id, run_id)[2]
+                if (current['generation'], current['runner_id']) != (admitted['generation'], admitted['runner_id']):
+                    raise TaskError('Run ownership differs from the saved execution admission')
             if current['status'] != 'running':
                 if current['status'] in ('succeeded', 'failed', 'cancelled'):
                     signals.require_delivery(signals.sync(store, task_id=task_id))
@@ -242,29 +285,30 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                     break
                 continue
             runtime.check(store, task_id, run_id)
-            directory = store.local / 'executions' / digest(execution_id) / str(index)
-            context_path, result_path = directory / 'context.json', directory / 'result.json'
-            marker = runtime.local_state(store, task_id, run_id).with_suffix('.execution.json')
-            execution = json.loads(marker.read_text()) if marker.is_file() else None
-            if current.get('execution_claim') and not (execution and execution['phase'] in ('claiming', 'exited')):
-                reason, attention = 'execution_outcome_unknown', True
-                steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
-                break
-            if not execution:
-                workspace = directory / 'work'
-                runtime.prepare(store, task_id, run_id, workspace)
-                context = dict(protocol=PROTOCOL, repository=str(store.repo), remote=store.remote,
-                               branch=store.ref.removeprefix('refs/heads/'), workspace=str(workspace),
-                               transport_adapter=getattr(store.transport, 'program', None),
-                               result_path=str(result_path), run=current,
-                               task_path=runtime.root(task_id, current), input_plan=choice['plan'])
-                atomic_json(context_path, context)
-            if not execution or execution['phase'] == 'claiming':
-                execution = lifecycle.execute(store, task_id, run_id, [program, str(context_path)])
-            if execution['phase'] != 'exited' or execution.get('exit_code') != 0:
-                reason, attention = 'executor_failed_or_interrupted', True
-                steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
-                break
+            if not choice.get('finish_only'):
+                directory = store.local / 'executions' / digest(execution_id) / str(index)
+                context_path, result_path = directory / 'context.json', directory / 'result.json'
+                marker = runtime.local_state(store, task_id, run_id).with_suffix('.execution.json')
+                execution = json.loads(marker.read_text()) if marker.is_file() else None
+                if current.get('execution_claim') and not (execution and execution['phase'] in ('claiming', 'exited')):
+                    reason, attention = 'execution_outcome_unknown', True
+                    steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
+                    break
+                if not execution:
+                    workspace = directory / 'work'
+                    runtime.prepare(store, task_id, run_id, workspace)
+                    context = dict(protocol=PROTOCOL, repository=str(store.repo), remote=store.remote,
+                                   branch=store.ref.removeprefix('refs/heads/'), workspace=str(workspace),
+                                   transport_adapter=getattr(store.transport, 'program', None),
+                                   result_path=str(result_path), run=current,
+                                   task_path=runtime.root(task_id, current), input_plan=choice['plan'])
+                    atomic_json(context_path, context)
+                if not execution or execution['phase'] == 'claiming':
+                    execution = lifecycle.execute(store, task_id, run_id, [program, str(context_path)])
+                if execution['phase'] != 'exited' or execution.get('exit_code') != 0:
+                    reason, attention = 'executor_failed_or_interrupted', True
+                    steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
+                    break
             value = worker_result(result_path, current)
             finish = partial(runtime.publish, store, finish_id, task_id, run_id,
                              outcome=value['outcome'], summary=value['summary'],

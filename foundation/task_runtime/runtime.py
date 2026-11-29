@@ -236,7 +236,7 @@ def add_task(store, operation_id, *, title, task_id=None, body="", max_runners=1
         changes.update({path + "/task.json": encode(task), path + "/task.md": body.encode(),
                         path + "/runtime.json": encode(runtime)})
         return changes, task
-    return store.transact(operation_id, request, apply, accept_push=True)
+    return store.transact(operation_id, request, apply)
 
 
 def list_tasks(store, include_archived=False):
@@ -297,7 +297,7 @@ def edit_task(store, operation_id, task_id, expected_revision, *, title=None, bo
         if body is not None:
             changes[root(task_id, snapshot) + "/task.md"] = body.encode()
         return changes, task
-    return store.transact(operation_id, request, apply, accept_push=True)
+    return store.transact(operation_id, request, apply)
 
 
 def start(store, operation_id, task_id, runner_id, *, run_id=None, machine_id=None, item_key=None,

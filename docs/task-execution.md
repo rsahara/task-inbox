@@ -190,7 +190,9 @@ invocations with their current writer, then switch all writers together.
 A previously finished step is read back, its signal delivery and normal cleanup
 are reconciled, and it is never relaunched. A surviving local
 `exited` execution marker and bound result can finish a save interrupted after
-worker exit. A running/ambiguous launch, a nonzero exit or loss of local execution
+worker exit. On the owning checkout, a fresh invocation also recognizes that
+stopped executor in the occupied slot and completes its original result. A
+read-only check reports it as `finish_pending`. A running/ambiguous launch, a nonzero exit or loss of local execution
 evidence preserves ownership and returns `needs_attention`; a second clone must
 not infer that the old executor stopped. Use existing `run observe`, reports,
 confirmed-stop recovery and business receipt reconciliation. A failure saving
