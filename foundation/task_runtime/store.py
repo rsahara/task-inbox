@@ -1,4 +1,5 @@
 """Single-ref transactions, immutable Git objects, and durable push reconciliation."""
+from bisect import bisect_left
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -85,6 +86,39 @@ def safe_path(value):
 
 def refs_overlap(left, right):
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
+
+
+def _index_changes(existing, changes):
+    """Resolve explicit deletions before checking file/directory replacements."""
+    paths = sorted(existing)
+
+    def descendants(path):
+        prefix = path + b"/"
+        for i in range(bisect_left(paths, prefix), len(paths)):
+            name = paths[i]
+            if not name.startswith(prefix):
+                break
+            yield name
+
+    deleted = set()
+    for path, value in changes.items():
+        if value is None:
+            deleted.update(descendants(path))
+            if path in existing:
+                deleted.add(path)
+
+    for path, value in changes.items():
+        parent = path.rpartition(b"/")[0]
+        while parent:
+            if parent in changes:
+                if value is not None and changes[parent] is not None:
+                    raise TaskError("File/directory collision")
+            elif parent in existing and parent not in deleted:
+                raise TaskError("Parent path is not a directory")
+            parent = parent.rpartition(b"/")[0]
+        if value is not None and any(name not in deleted for name in descendants(path)):
+            raise TaskError("Replacing a directory would discard undeleted files")
+    return deleted, {path: value for path, value in changes.items() if value is not None}
 
 
 def atomic_json(path, value):
@@ -310,59 +344,82 @@ class Store:
     def blob(self, content):
         return ("100644", "blob", git(self.repo, "hash-object", "-w", "--stdin", input=content))
 
-    def empty_tree(self):
-        if not hasattr(self, "_empty_tree"):
-            self._empty_tree = git(self.repo, "mktree", "-z", input=b"")
-        return self._empty_tree
+    def commit(self, parent, changes, message, *, previous=None, base_entries=None):
+        """Commit staged changes using a private HEAD and an unmaterialized index."""
+        changes = {safe_path(path).encode(): value for path, value in changes.items()}
+        oid_pattern = r"[0-9a-f]{40}|[0-9a-f]{64}"
+        if parent and not re.fullmatch(oid_pattern, parent):
+            parent = git(self.repo, "rev-parse", "--verify", "--end-of-options", parent + "^{commit}")
+        if previous is not None and (not parent or not re.fullmatch(oid_pattern, previous)):
+            raise TaskError("Invalid previous snapshot commit")
 
-    def tree(self, parent, changes):
-        """Rewrite only affected trees; no checkout, index, or shared FETCH_HEAD."""
-        grouped = {}
-        for path, value in changes.items():
-            safe_path(path)
-            head, _, tail = path.partition("/")
-            grouped.setdefault(head, {})[tail] = value
-        original = {}
-        if parent:
-            for row in git(self.repo, "ls-tree", "-z", parent, binary=True).split(b"\0"):
-                if row:
-                    header, name = row.split(b"\t", 1)
-                    original[name.decode()] = tuple(header.decode().split())
-        for name, children in grouped.items():
-            old = original.get(name)
-            descendants = {path: value for path, value in children.items() if path}
-            if "" in children:
-                value = children[""]
-                if value is None:
-                    # Deleting the old file permits adding a directory at the
-                    # same path in this transaction.
-                    original.pop(name, None)
-                    old = None
-                else:
-                    if any(entry is not None for entry in descendants.values()):
-                        raise TaskError("File/directory collision")
-                    if old and old[1] == "tree":
-                        remaining = self.tree(old[2], descendants)
-                        if remaining != self.empty_tree():
-                            raise TaskError("Replacing a directory would discard undeleted files")
-                    original[name] = self.blob(value) if isinstance(value, bytes) else value
-                    continue
-            if descendants:
-                if old and old[1] != "tree":
-                    raise TaskError("Parent path is not a directory")
-                child = self.tree(old[2] if old else None, descendants)
-                if child == self.empty_tree():
-                    original.pop(name, None)
-                else:
-                    original[name] = ("040000", "tree", child)
-        rows = [f"{mode} {kind} {oid}\t{name}".encode() + b"\0"
-                for name, (mode, kind, oid) in sorted(original.items())]
-        return git(self.repo, "mktree", "-z", input=b"".join(rows))
+        with tempfile.TemporaryDirectory(dir=self.local, prefix="commit-") as directory:
+            private = Path(directory)
+            work = private / "work"
+            work.mkdir()
+            # Only this Git directory owns the index and HEAD. Objects and
+            # repository configuration come from the existing common directory.
+            (private / "HEAD").write_text("ref: refs/worktree/task-inbox\n")
+            (private / "reftable").mkdir()
+            env = dict(os.environ, GIT_COMMON_DIR=str(self.common), GIT_INDEX_FILE=str(private / "index"))
+            options = (f"--git-dir={private}", f"--work-tree={work}", "-c", "core.bare=false",
+                       "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                       "-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false",
+                       "-c", "index.sparse=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0")
 
-    def commit(self, parent, changes, message):
-        tree = self.tree(parent, changes)
-        parents = ["-p", parent] if parent else []
-        return git(self.repo, "commit-tree", tree, *parents, input=message + "\n")
+            def local(*args, **kwargs):
+                return git(self.repo, *options, *args, env=env, **kwargs)
+
+            if parent:
+                local("update-ref", "--no-deref", "HEAD", parent)
+            else:
+                local("symbolic-ref", "HEAD", "refs/worktree/task-inbox")
+            local("read-tree", parent or "--empty")
+            if base_entries is not None:
+                existing = {name.encode() for name in base_entries}
+            else:
+                existing = set(local("ls-files", "-z", binary=True).split(b"\0")) - {b""}
+            deleted, added = _index_changes(existing, changes)
+            zeros = b"0" * len(parent or "")
+            rows = [b"0 " + zeros + b"\t" + name + b"\0" for name in sorted(deleted)]
+            objects = set()
+            modes = {"100644": "blob", "100755": "blob", "120000": "blob", "160000": "commit"}
+            for name, value in added.items():
+                if isinstance(value, bytes):
+                    mode, kind, oid = self.blob(value)
+                else:
+                    mode, kind, oid = value
+                    if modes.get(mode) != kind or not re.fullmatch(oid_pattern, oid):
+                        raise TaskError("Invalid staged Git object")
+                    objects.add((oid, kind))
+                rows.append(f"{mode} {oid}\t".encode() + name + b"\0")
+            if objects:
+                checks = sorted(objects)
+                types = git(self.repo, "cat-file", "--batch-check=%(objecttype)",
+                            input="".join(oid + "\n" for oid, _ in checks)).splitlines()
+                for (oid, kind), actual in zip(checks, types, strict=True):
+                    if actual != kind and not (kind == "commit" and actual == oid + " missing"):
+                        raise TaskError("Staged Git object is missing or has the wrong type")
+            if rows:
+                local("update-index", "-z", "--index-info", input=b"".join(rows))
+            paths = sorted((existing - deleted) | added.keys())
+            if paths:
+                # The private worktree is empty. Commit should use the staged
+                # entries without probing their paths on disk.
+                local("update-index", "--skip-worktree", "-z", "--stdin", input=b"\0".join(paths) + b"\0")
+            if previous:
+                # Keep both parents even when the previous candidate descends
+                # from the accepted baseline.
+                (private / "MERGE_HEAD").write_text(previous + "\n")
+                (private / "MERGE_MODE").write_text("no-ff")
+            for role in ("AUTHOR", "COMMITTER"):
+                key = f"GIT_{role}"
+                name, _, identity_tail = git(self.repo, "var", key + "_IDENT").rpartition(" <")
+                email, _, date = identity_tail.partition("> ")
+                env.update({key + "_NAME": name, key + "_EMAIL": email, key + "_DATE": date})
+            local("commit", "--quiet", "--allow-empty", "--allow-empty-message", "--no-status",
+                  "--no-gpg-sign", "--no-verbose", "--cleanup=verbatim", "-F", "-", input=message + "\n")
+            return local("rev-parse", "--verify", "HEAD")
 
     def contains(self, head, commit):
         if not head:
@@ -486,7 +543,8 @@ class Store:
                     if request.get('kind', '').startswith('run-') and request.get('task_id') and request.get('run_id'):
                         receipt['scope'] = {key: request[key] for key in ('task_id', 'run_id')}
                     changes[receipt_path] = encode(receipt)
-                    candidate = self.commit(tip, changes, "Task operation " + request["kind"] + " " + operation_id)
+                    candidate = self.commit(tip, changes, "Task operation " + request["kind"] + " " + operation_id,
+                                            base_entries=snapshot.entries)
                     # A journal SHA alone does not keep objects alive through
                     # GC. Pin the exact candidate before journaling or pushing.
                     git(self.repo, "update-ref", retention_ref, candidate)

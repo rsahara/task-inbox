@@ -14,9 +14,9 @@ import threading
 
 EVENTS = itertools.count(1)
 OPERATIONS = frozenset(('rev-parse', 'ls-remote', 'fetch', 'push', 'update-ref',
-    'commit-tree', 'cat-file', 'worktree', 'branch', 'diff', 'add', 'commit',
-    'status', 'merge-base', 'apply', 'write-tree', 'ls-tree', 'rev-list',
-    'config', 'check-ref-format', 'ls-files', 'show'))
+    'cat-file', 'worktree', 'branch', 'diff', 'add', 'commit', 'status', 'merge-base',
+    'apply', 'read-tree', 'update-index', 'ls-tree', 'rev-list', 'config',
+    'check-ref-format', 'ls-files', 'show', 'hash-object', 'symbolic-ref', 'var'))
 
 # Auto maintenance must remain a child of the Git command that we own. Git
 # 2.52 can detach even when no task needs work; a non-reaping container PID 1
@@ -53,12 +53,12 @@ class ProcessOwner:
         if self.cancelled is not None:
             raise SystemExit(128 + self.cancelled)
 
-    def start(self, args, cwd):
+    def start(self, args, cwd, env=None):
         # Defer default cancellation during Popen's internal fork/pid handoff.
         # The child inherits ordinary signal dispositions, not a blocked mask.
         self.protected = True
         try:
-            OwnedProcess(self, args, cwd=cwd, stdin=subprocess.PIPE,
+            OwnedProcess(self, args, cwd=cwd, env=env, stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          start_new_session=True)
         finally:
@@ -203,12 +203,12 @@ def cancellation_signals(owner):
                     signal.signal(sig, handler)
 
 
-def run_process(args, *, cwd=None, input=None, timeout):
+def run_process(args, *, cwd=None, env=None, input=None, timeout):
     """Own spawn, handoff, monitoring and cleanup for Git and control children."""
     owner = ProcessOwner()
     with cancellation_signals(owner):
         try:
-            owner.start(args, cwd)
+            owner.start(args, cwd, env)
             stdout, stderr = owner.process.communicate(input, timeout=timeout)
             return subprocess.CompletedProcess(args, owner.process.returncode, stdout, stderr)
         except subprocess.TimeoutExpired as error:
@@ -222,7 +222,7 @@ def run_process(args, *, cwd=None, input=None, timeout):
                 owner.raise_cancelled()
 
 
-def git(repo, *args, input=None, strip=True, binary=False, predicate=False):
+def git(repo, *args, input=None, strip=True, binary=False, predicate=False, env=None):
     setting = "TASKS_GIT_TIMEOUT_SECONDS"
     if args[:2] == ("worktree", "add") and "TASKS_GIT_WORKTREE_ADD_TIMEOUT_SECONDS" in os.environ:
         setting = "TASKS_GIT_WORKTREE_ADD_TIMEOUT_SECONDS"
@@ -236,7 +236,7 @@ def git(repo, *args, input=None, strip=True, binary=False, predicate=False):
     event = next(EVENTS)
     data = input.encode() if isinstance(input, str) else input
     try:
-        result = run_process(['git', *GIT_PROCESS_OPTIONS, *args], cwd=repo, input=data, timeout=seconds)
+        result = run_process(['git', *GIT_PROCESS_OPTIONS, *args], cwd=repo, env=env, input=data, timeout=seconds)
     except subprocess.TimeoutExpired as error:
         raise git_failure(operation, event, error.output or b'', error.stderr or b'',
                           timed_out=True) from None

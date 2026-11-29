@@ -1,12 +1,13 @@
 """Storage invariants, local durability, and transactions against real Git objects."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from task_runtime_test import RuntimeCase
-from task_runtime import layout, maintenance, runtime
+from task_runtime import git_support, layout, maintenance, runtime
 from task_runtime.store import (CONTROL, GitFailure, Snapshot, Store, TaskError,
                                 atomic_json, digest, encode, git, identity, local_lock,
                                 refs_overlap, safe_path)
@@ -116,6 +117,53 @@ class StoreTest(RuntimeCase):
         deleted = self.sa.commit(first, {'dir/one': None, 'dir/two': None, 'missing/child': None}, 'delete')
         self.assertEqual(set(Snapshot(self.sa, deleted).entries), {'file'})
         self.assertEqual(Snapshot(self.sa, first).read('dir/two'), b'two')
+
+    def test_commit_uses_private_head_and_index_without_checkout_or_hooks(self):
+        head = self.git(self.a, 'rev-parse', 'HEAD')
+        refs = self.git(self.a, 'for-each-ref', '--format=%(refname) %(objectname)')
+        worktrees = self.git(self.a, 'worktree', 'list', '--porcelain')
+        (self.a / 'staged.txt').write_bytes(b'staged\n')
+        self.git(self.a, 'add', 'staged.txt')
+        index = (self.a / '.git/index').read_bytes()
+        alternate = self.base / 'alternate-index'
+        alternate.write_bytes(index)
+        hooks = self.a / '.git/hooks'
+        hooks.mkdir(exist_ok=True)
+        self.git(self.a, 'config', 'core.hooksPath', str(hooks))
+        for name in ('pre-commit', 'reference-transaction'):
+            hook = hooks / name
+            hook.write_text('#!/bin/sh\nexit 1\n')
+            hook.chmod(0o755)
+        with patch.dict(os.environ, GIT_INDEX_FILE=str(alternate)), \
+                patch.object(git_support, 'run_process', wraps=git_support.run_process) as commands:
+            oid = self.sa.commit(head, {'result.txt': b'output\n'}, 'Private candidate')
+        self.assertEqual(self.git(self.a, 'rev-parse', 'HEAD'), head)
+        self.assertEqual(self.git(self.a, 'for-each-ref', '--format=%(refname) %(objectname)'), refs)
+        self.assertEqual(self.git(self.a, 'worktree', 'list', '--porcelain'), worktrees)
+        self.assertEqual((self.a / '.git/index').read_bytes(), index)
+        self.assertEqual(alternate.read_bytes(), index)
+        self.assertEqual(self.git(self.a, 'diff', '--name-only', head, oid), 'result.txt')
+        self.assertEqual(list(self.sa.local.glob('commit-*')), [])
+        argv = [call.args[0] for call in commands.call_args_list]
+        self.assertTrue(any('commit' in cmd for cmd in argv))
+        self.assertFalse(any(set(cmd) & {'mktree', 'commit-tree', 'checkout', 'worktree'} for cmd in argv))
+
+    def test_commit_keeps_snapshot_parents_and_exact_staged_mode(self):
+        base = self.sa.commit(None, {'dir/original': b'original'}, 'Root')
+        previous = self.sa.commit(base, {'private': b'previous'}, 'Previous snapshot')
+        blob = self.sa.blob(b'\x00\xff')[-1]
+        missing_gitlink = '1' * len(base)
+        changes = {'dir': None, 'dir/日本語': ('100755', 'blob', blob),
+                   'submodule': ('160000', 'commit', missing_gitlink)}
+        candidate = self.sa.commit(base, changes, 'Retained snapshot', previous=previous)
+        self.assertEqual(self.git(self.a, 'rev-list', '--parents', '-n', '1', candidate).split(),
+                         [candidate, base, previous])
+        snapshot = Snapshot(self.sa, candidate)
+        self.assertEqual(snapshot.read('dir/日本語'), b'\x00\xff')
+        self.assertEqual(snapshot.entries, {'dir/日本語': ('100755', 'blob', blob),
+                                            'submodule': ('160000', 'commit', missing_gitlink)})
+        with self.assertRaisesRegex(TaskError, 'wrong type'):
+            self.sa.commit(base, {'invalid': ('100644', 'blob', base)}, 'Invalid')
 
     def test_push_rejects_history_replacement_and_invalid_remote_names(self):
         authority = self.sa.fetch()

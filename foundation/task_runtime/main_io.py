@@ -183,11 +183,9 @@ def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=Tr
     # The tree is relative to the accepted baseline. Keep earlier attempts
     # reachable too, so an unaccepted push can still replay after local GC.
     previous = git(store.repo, 'for-each-ref', '--format=%(objectname)', ref)
-    parents = ['-p', baseline.commit]
-    if previous and previous != baseline.commit:
-        parents += ['-p', previous]
-    commit = git(store.repo, 'commit-tree', store.tree(baseline.commit, changes), *parents,
-                 input='Snapshot explicitly submitted task output ' + run_id + '\n')
+    commit = store.commit(baseline.commit, changes, 'Snapshot explicitly submitted task output ' + run_id,
+                          previous=previous if previous and previous != baseline.commit else None,
+                          base_entries=baseline.entries)
     git(store.repo, 'update-ref', ref, commit)
     return Snapshot(store, commit), set(changes)
 
