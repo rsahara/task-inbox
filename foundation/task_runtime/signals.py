@@ -287,27 +287,30 @@ def sync(store, *, task_id=None, participant=None, snapshot=None):
     return dict(required=bool(selected), delivered=delivered, blocked=blocked, needs_attention=bool(blocked))
 
 
-def after_publication(store, task_id, authority, result):
+def after_publication(store, task_id, authority, result, receipt_observed):
     from . import main_io
     from .store import GitFailure, Snapshot
     from .transport import TransportError
     if not enabled(authority):
         return sync(store, task_id=task_id, snapshot=authority)
     if not main_io.enabled(authority):
-        receipt = CONTROL + '/operations/' + result['operation_id'] + '.json'
+        commit = result['authority_commit']
+        pending = dict(required=True, delivered=None, blocked=[], needs_attention=True, pending=True)
         try:
             # A replay already read the main that contains this publication and its current routes.
-            if receipt not in authority.metadata_snapshot(receipt).entries:
-                candidate = Snapshot(store, result['authority_commit'])
+            if not receipt_observed:
+                candidate = Snapshot(store, commit)
                 routes = candidate.json(SUBSCRIPTIONS, {}).get('subscriptions', [])
                 if not any(route['task_id'] == task_id for route in routes) or not catalog(candidate, task_id):
                     return dict(required=False, delivered=0, blocked=[], needs_attention=False)
                 authority = store.snapshot()
+                if not store.contains(authority.commit, commit):
+                    return pending
             if not main_io.enabled(authority):
                 delivery = sync(store, task_id=task_id, snapshot=authority)
                 return require_delivery(delivery)
         except (GitFailure, TransportError):
-            return dict(required=True, delivered=None, blocked=[], needs_attention=True, pending=True)
+            return pending
     return dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
 
 
