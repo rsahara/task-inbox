@@ -95,6 +95,17 @@ class TaskIOTest(fixtures.RuntimeCase):
             task_io.forward(self.sa, 'later', 't', 'r', 'two', 'target', 'unexpected', 'work', {})
         self.assertEqual({m['id'] for m in task_io.pending(self.sb, 'target')['messages']}, {'occupied', 'free'})
 
+    def test_completed_legacy_input_cannot_create_a_new_delivery(self):
+        self.setup_io()
+        self.add('target')
+        self.send()
+        self.start()
+        result = dict(status='succeeded', destination_task='target', message_id='out')
+        task_io.complete(self.sa, 'ack', 't', 'r', 'one', result)
+        with self.assertRaisesRegex(TaskError, 'message not found'):
+            task_io.forward(self.sa, 'forward', 't', 'r', 'one', 'target', 'out', 'work', {})
+        self.assertEqual(task_io.pending(self.sb, 'target')['messages'], [])
+
     def test_upgrade_keeps_existing_default_inbox_and_pending_messages(self):
         self.add(); sent = self.send(); run = self.start()
         self.assertEqual(self.sb.snapshot().json('.task-system/config.json')['io_ref_prefix'], 'task-io')

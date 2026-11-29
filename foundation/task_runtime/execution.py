@@ -95,19 +95,21 @@ def stopped_result(store, snapshot, task_id, run_id):
     """Find the owning executor's result without launching another worker."""
     state = runtime.local_state(store, task_id, run_id)
     marker = state.with_suffix('.execution.json')
+    if not marker.exists():
+        return None
     try:
         record = json.loads(marker.read_text())
+        if not isinstance(record, dict):
+            raise InvalidExecutorResult('Invalid original executor state')
+        if record.get('phase') != 'exited' or record.get('exit_code') != 0:
+            return None
         local = json.loads(state.read_text())
-    except FileNotFoundError:
-        return None
     except (OSError, ValueError, RecursionError):
         raise InvalidExecutorResult('Cannot read the original executor state') from None
-    if not isinstance(record, dict) or not isinstance(local, dict) or not isinstance(local.get('path'), str):
+    if not isinstance(local, dict) or not isinstance(local.get('path'), str):
         raise InvalidExecutorResult('Invalid original executor state')
     workspace = Path(local['path'])
     if workspace.name != 'work' or workspace.parent.parent.parent != store.local / 'executions':
-        return None
-    if record.get('phase') != 'exited' or record.get('exit_code') != 0:
         return None
     run = runtime.load_run(snapshot, task_id, run_id)[2]
     claim = run.get('execution_claim') or {}

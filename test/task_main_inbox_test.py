@@ -92,6 +92,18 @@ class MainInboxTest(RuntimeCase):
         self.assertEqual(task_io.status(self.sb, 'source', 'input')['status'], 'pending')
         self.assertIs(task_io.message(self.sb, 'viewer', 'out')[0]['payload']['different'], True)
 
+    def test_forward_cannot_create_a_delivery_for_an_already_completed_source(self):
+        task_io.send(self.sa, 'send', 'source', 'input', 'work', {})
+        self.start('one', task='source')
+        result = dict(status='succeeded', destination_task='viewer', message_id='out')
+        task_io.complete(self.sa, 'ack', 'source', 'one', 'input', result)
+        args = (self.sa, 'transfer', 'source', 'one', 'input', 'viewer', 'out', 'work', {})
+        with self.assertRaisesRegex(TaskError, 'already completed'):
+            task_io.forward(*args)
+        self.assertFalse(task_io.pending(self.sb, 'viewer')['messages'])
+        task_io.send(self.sa, 'existing', 'viewer', 'out', 'work', {})
+        self.assertEqual(task_io.forward(*args)['result'], result)
+
     def test_separate_input_acknowledgement_stays_pending_until_accepted(self):
         task_io.send(self.sa, 'send', 'source', 'input', 'work', {})
         self.run_source('one', [])
@@ -639,6 +651,32 @@ class MainInboxTest(RuntimeCase):
 
 
 class InboxMigrationTest(RuntimeCase):
+    def test_legacy_publication_without_subscribers_completes_on_push(self):
+        self.add('source', interface=interface())
+        signals.enable(self.sa, 'enable-signals')
+        self.start('old', task='source')
+        self.prepare('old', task='source')
+        signals.put(self.sa, 'source', 'old', signal())
+        pushed = False
+        push, snapshot = self.sa.push, self.sa.snapshot
+        def deliver(*args, **kwargs):
+            nonlocal pushed
+            value = push(*args, **kwargs)
+            if args[0] == self.sa.ref:
+                pushed = True
+            return value
+        def read():
+            if pushed:
+                raise TaskError('main read after successful push')
+            return snapshot()
+        for operation, outcome in [('save', None), ('end', 'succeeded')]:
+            pushed = False
+            with patch.object(self.sa, 'push', side_effect=deliver), patch.object(self.sa, 'snapshot', side_effect=read):
+                result = runtime.publish(self.sa, operation, 'source', 'old', outcome=outcome)
+            self.assertTrue(pushed)
+            self.assertFalse(result['notifications']['required'])
+        self.assertEqual(runtime.load_run(self.sb.snapshot(), 'source', 'old')[2]['status'], 'succeeded')
+
     def test_replaying_legacy_finish_after_migration_does_not_emit_new_notifications(self):
         self.add('source', interface=interface())
         self.add('viewer', interface=interface())

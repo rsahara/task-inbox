@@ -162,6 +162,13 @@ class ExecutionTest(fixtures.RuntimeCase):
             marker.write_text(invalid_marker)
             self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
         marker.write_bytes(original_marker)
+        state = runtime.local_state(self.sa, 't', run_id)
+        original_state = state.read_bytes()
+        state.unlink()
+        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
+        with self.assertRaisesRegex(execution.InvalidExecutorResult, 'missing or invalid'):
+            self.execute('next-trigger')
+        state.write_bytes(original_state)
         read_inputs = execution.inputs
         def break_later_inputs(store, snapshot, task_id, interface):
             if runtime.load_run(snapshot, task_id, run_id)[2]['status'] == 'running':

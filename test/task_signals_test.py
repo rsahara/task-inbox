@@ -45,6 +45,30 @@ class SignalTest(RuntimeCase):
         self.assertFalse(task_io.pending(self.sb, 'assessor')['messages'])
         self.assertEqual(signals.sync(self.sb)['delivered'], 0)
 
+    def test_missing_legacy_delivery_snapshot_defers_the_notice_after_publication(self):
+        from task_runtime.store import GitFailure
+        self.prepared()
+        signals.put(self.sa, 'source', 'run', value())
+        push, snapshot = self.sa.push, self.sa.snapshot
+        published = False
+        def write(*args, **kwargs):
+            nonlocal published
+            result = push(*args, **kwargs)
+            if args[0] == self.sa.ref:
+                published = True
+            return result
+        def read():
+            if published:
+                raise GitFailure('unavailable', {'definite_rejection': False})
+            return snapshot()
+        with patch.object(self.sa, 'push', side_effect=write), patch.object(self.sa, 'snapshot', side_effect=read):
+            saved = runtime.publish(self.sa, 'save', 'source', 'run')
+        self.assertTrue(saved['notifications']['pending'])
+        self.assertTrue(saved['notifications']['needs_attention'])
+        self.assertEqual(saved['authority_commit'], self.sb.fetch())
+        self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
+        self.assertEqual(signals.sync(self.sb)['delivered'], 2)
+
     def test_partial_delivery_and_lost_response_recover_elsewhere(self):
         self.prepared()
         original = task_io.send

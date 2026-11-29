@@ -286,6 +286,26 @@ def sync(store, *, task_id=None, participant=None, snapshot=None):
     return dict(required=bool(selected), delivered=delivered, blocked=blocked, needs_attention=bool(blocked))
 
 
+def after_publication(store, task_id, authority, result):
+    from . import main_io
+    from .store import GitFailure, Snapshot
+    from .transport import TransportError
+    if enabled(authority) and not main_io.enabled(authority):
+        candidate = Snapshot(store, result['authority_commit'])
+        routes = candidate.json(SUBSCRIPTIONS, {}).get('subscriptions', [])
+        if any(route['task_id'] == task_id for route in routes) and catalog(candidate, task_id):
+            # A cross-ref notice may only describe data that actually reached main.
+            try:
+                authority = store.snapshot()
+            except (GitFailure, TransportError):
+                return dict(required=True, delivered=0, blocked=[], needs_attention=True, pending=True)
+        else:
+            authority = candidate
+    if main_io.enabled(authority):
+        return dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
+    return require_delivery(sync(store, task_id=task_id, snapshot=authority))
+
+
 def startup_sync(store, task_id):
     result = sync(store, participant=task_id)
     if result['blocked']:

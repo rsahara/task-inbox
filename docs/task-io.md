@@ -149,7 +149,8 @@ Use `io forward` when delivery completes a particular input. Supply the source
 appends the destination message and records the source result in one main
 commit. A successful push returns immediately. If the update is absent, the
 original input remains pending. Retry the same operation and payload within
-the run. A replacement run uses its own operation ID and the same destination
+the run. An already completed source can only replay a delivery that is present
+with matching content. A replacement run uses its own operation ID and the same destination
 message ID. On legacy separate refs, forwarding verifies the immutable
 destination message before acknowledging the source. If the sender stops
 between these writes, retry with the same destination ID and payload.

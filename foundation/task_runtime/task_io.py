@@ -344,7 +344,10 @@ def forward(store, operation_id, task_id, run_id, message_id, destination_task,
     if main_io.enabled(authority):
         def accept(snapshot):
             changes, receipt = _main_receipt(snapshot, task_id, run_id, message_id, result)
-            changes.update(main_io.append(snapshot, destination_task, outgoing))
+            delivery = main_io.append(snapshot, destination_task, outgoing)
+            if delivery and not changes:
+                raise TaskError('Cannot forward an already completed input to a missing destination')
+            changes.update(delivery)
             return changes, receipt
         return store.transact(operation_id, request, accept, accept_push=True)
 
@@ -358,7 +361,8 @@ def forward(store, operation_id, task_id, run_id, message_id, destination_task,
         # Legacy destination inboxes are separate append-only refs. Check the
         # exact envelope only when the source receipt is about to be committed.
         send_id = digest(dict(kind='io-forward-send', operation_id=operation_id))
-        send(store, send_id, destination_task, destination_message_id, kind, payload, authority=snapshot)
+        if not snapshot.json(receipt_path(task_id, message_id, snapshot)):
+            send(store, send_id, destination_task, destination_message_id, kind, payload, authority=snapshot)
         saved, _ = message(store, destination_task, destination_message_id, authority=snapshot)
         if encode(saved) != encode(outgoing):
             raise MessageConflict('Forwarded message differs from the requested envelope')

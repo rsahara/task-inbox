@@ -631,14 +631,7 @@ def publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", d
     result, authority = _publish(store, operation_id, task_id, run_id, outcome=outcome,
                       summary=summary, discard_output=discard_output, completion_record=completion_record, input_results=input_results)
     from . import signals
-    from . import main_io
-    if signals.enabled(authority) and not main_io.enabled(authority):
-        # Legacy signal delivery operates on other refs and needs current main.
-        authority = store.snapshot()
-    if main_io.enabled(authority):
-        delivery = dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
-    else:
-        delivery = signals.require_delivery(signals.sync(store, task_id=task_id, snapshot=authority))
+    delivery = signals.after_publication(store, task_id, authority, result)
     if outcome:
         from . import maintenance
         maintenance.maintain(store, task_id, run_id)
