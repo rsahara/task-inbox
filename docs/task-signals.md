@@ -53,9 +53,10 @@ notifies late subscribers of current records, including ended records.
 message IDs (source task, signal ID, revision) with existing messages in each
 subscriber inbox. It sends only missing messages, reusing inbox CAS/idempotency.
 With schema 10, publication skips the post-push authority read when the saved
-commit has no subscribed output to deliver. If the read for a cross-ref notice
-fails, publication returns its successful commit with `notifications.pending`
-and `notifications.needs_attention`. The next signal sync delivers from main.
+commit has no subscribed output to deliver. All legacy subscribers share the confirmed main snapshot. If a read of main
+or a subscriber inbox fails, publication returns its successful commit with `notifications.pending`
+and `notifications.needs_attention`. The delivered count is unknown when a partial
+delivery may have occurred. The next signal sync delivers the missing messages from main.
 There is no delivery ledger, outbox, publication intent, or per-subscriber cursor.
 Completed inbox messages still suppress duplicate delivery; retain inbox messages
 under the existing inbox retention contract. Conflicting IDs are reported while

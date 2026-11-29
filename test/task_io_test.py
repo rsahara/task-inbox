@@ -40,8 +40,8 @@ class TaskIOTest(fixtures.RuntimeCase):
         self.assertIsNone(reader.remote_tip(run['heartbeat_ref']))
         self.assertEqual(reader.snapshot().json('.task-system/config.json')['authority_ref'], store.ref)
 
-    def test_legacy_git_only_forward_leaves_both_refs_untouched(self):
-        self.add(recovery_mode='git_only')
+    def test_forward_requires_main_inbox_before_writing_either_side(self):
+        self.setup_io()
         self.add('target')
         self.send()
         self.start()
@@ -51,60 +51,6 @@ class TaskIOTest(fixtures.RuntimeCase):
         self.assertEqual(self.sb.fetch(), before)
         self.assertIsNone(self.sb.remote_tip('refs/heads/task-io/target/inbox'))
         self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'pending')
-
-    def test_legacy_forward_keeps_the_input_until_the_exact_destination_is_visible(self):
-        from task_runtime import signals
-        self.setup_io()
-        self.add('target')
-        signals.enable(self.sa, 'signals')
-        self.send()
-        self.start()
-        args = ('transfer', 't', 'r', 'one', 'target', 'out', 'example', {'value': 'one'})
-        with patch.object(self.sa, 'push', return_value=None), patch('time.sleep'), self.assertRaisesRegex(TaskError, 'operation transfer$'):
-            task_io.forward(self.sa, *args)
-        push = task_io.IOStore.push
-        def miss_send(stream, ref, candidate, expected, **kwargs):
-            if stream.manifest['task_id'] == 'target' and expected:
-                return
-            return push(stream, ref, candidate, expected, **kwargs)
-        with patch.object(task_io.IOStore, 'push', new=miss_send), self.assertRaisesRegex(TaskError, 'message not found'):
-            task_io.forward(self.sa, *args)
-        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'pending')
-        self.assertEqual(task_io.pending(self.sb, 'target')['messages'], [])
-        result = task_io.forward(self.sa, *args)
-        self.assertEqual(task_io.forward(self.sb, *args), result)
-        self.assertEqual([m['id'] for m in task_io.pending(self.sb, 'target')['messages']], ['out'])
-        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
-
-    def test_rejected_legacy_forward_keeps_the_source_result_editable(self):
-        self.setup_io()
-        self.add('target')
-        self.send('one')
-        self.send('two')
-        self.start()
-        task_io.send(self.sa, 'existing', 'target', 'occupied', 'work', {'other': True})
-        for mid in ('one', 'two'):
-            with self.assertRaises(task_io.MessageConflict):
-                task_io.forward(self.sa, 'forward-' + mid, 't', 'r', mid, 'target', 'occupied', 'work', {'other': 1})
-            self.assertEqual(task_io.status(self.sb, 't', mid)['status'], 'pending')
-        task_io.forward(self.sa, 'corrected', 't', 'r', 'one', 'target', 'free', 'work', {})
-        task_io.complete(self.sa, 'failed', 't', 'r', 'two', {'status': 'failed'})
-        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
-        self.assertEqual(task_io.status(self.sb, 't', 'two')['status'], 'failed')
-        with self.assertRaises(TaskError):
-            task_io.forward(self.sa, 'later', 't', 'r', 'two', 'target', 'unexpected', 'work', {})
-        self.assertEqual({m['id'] for m in task_io.pending(self.sb, 'target')['messages']}, {'occupied', 'free'})
-
-    def test_completed_legacy_input_cannot_create_a_new_delivery(self):
-        self.setup_io()
-        self.add('target')
-        self.send()
-        self.start()
-        result = dict(status='succeeded', destination_task='target', message_id='out')
-        task_io.complete(self.sa, 'ack', 't', 'r', 'one', result)
-        with self.assertRaisesRegex(TaskError, 'message not found'):
-            task_io.forward(self.sa, 'forward', 't', 'r', 'one', 'target', 'out', 'work', {})
-        self.assertEqual(task_io.pending(self.sb, 'target')['messages'], [])
 
     def test_upgrade_keeps_existing_default_inbox_and_pending_messages(self):
         self.add(); sent = self.send(); run = self.start()

@@ -150,15 +150,11 @@ appends the destination message and records the source result in one main
 commit. A successful push returns immediately. If the update is absent, the
 original input remains pending. Retry the same operation and payload within
 the run. An already completed source can only replay a delivery that is present
-with matching content. A replacement run uses its own operation ID and the same destination
-message ID. On legacy separate refs, forwarding verifies the immutable
-destination message before acknowledging the source. If the sender stops
-between these writes, retry with the same destination ID and payload.
-A legacy forward requires manual recovery and settlement of the sender's
-in-flight operations before takeover. The `git_only`, `fenced_lease` and
-`generation_timeout` policies require schema 11 for forwarding. They can
-revoke a sender while it is still running, and only the joint main update can
-check ownership when the destination message becomes visible.
+with matching content. A replacement run uses its own operation ID and the same
+destination message ID. Forwarding requires schema 11 so that the destination
+and receipt share the same authority update. A legacy installation receives an
+error before either side is written. Use the documented main-inbox migration
+to enable atomic forwarding.
 Ordinary sends use the successful push response in either format.
 
 Under schema 11, `io complete` writes the accepted receipt in one authority

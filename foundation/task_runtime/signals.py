@@ -258,6 +258,7 @@ def sync(store, *, task_id=None, participant=None, snapshot=None):
     subscriptions = snapshot.json(SUBSCRIPTIONS, {'subscriptions': []})['subscriptions']
     if participant is not None:
         subscriptions = [s for s in subscriptions if participant in (s['task_id'], s['consumer'])]
+    config = snapshot.json(CONTROL + '/config.json')
     inboxes, blocked = {}, []
     delivered = selected = 0
     for producer in sorted({s['task_id'] for s in subscriptions}):
@@ -272,14 +273,14 @@ def sync(store, *, task_id=None, participant=None, snapshot=None):
             for target in targets:
                 selected += 1
                 if target not in inboxes:
-                    inboxes[target] = task_io.IOStore(store, target).optional()
+                    inboxes[target] = task_io.IOStore(store, target, config=config).optional()
                 previous = inboxes[target].json('messages/' + mid + '.json')
                 try:
                     if previous:
-                        if previous != expected:
+                        if encode(previous) != encode(expected):
                             raise task_io.MessageConflict('Signal message identity collision')
                         continue
-                    task_io.send(store, mid, target, mid, KIND, payload)
+                    task_io.send(store, mid, target, mid, KIND, payload, authority=snapshot)
                     delivered += 1
                 except task_io.MessageConflict:
                     blocked.append(dict(task_id=target, message_id=mid, reason='message_id_conflict'))
@@ -290,20 +291,22 @@ def after_publication(store, task_id, authority, result):
     from . import main_io
     from .store import GitFailure, Snapshot
     from .transport import TransportError
-    if enabled(authority) and not main_io.enabled(authority):
+    if not enabled(authority):
+        return sync(store, task_id=task_id, snapshot=authority)
+    if not main_io.enabled(authority):
         candidate = Snapshot(store, result['authority_commit'])
         routes = candidate.json(SUBSCRIPTIONS, {}).get('subscriptions', [])
-        if any(route['task_id'] == task_id for route in routes) and catalog(candidate, task_id):
-            # A cross-ref notice may only describe data that actually reached main.
-            try:
-                authority = store.snapshot()
-            except (GitFailure, TransportError):
-                return dict(required=True, delivered=0, blocked=[], needs_attention=True, pending=True)
-        else:
-            authority = candidate
-    if main_io.enabled(authority):
-        return dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
-    return require_delivery(sync(store, task_id=task_id, snapshot=authority))
+        if not any(route['task_id'] == task_id for route in routes) or not catalog(candidate, task_id):
+            return dict(required=False, delivered=0, blocked=[], needs_attention=False)
+        try:
+            # Cross-ref notices describe confirmed main; any missing ones can be synced later.
+            authority = store.snapshot()
+            if not main_io.enabled(authority):
+                delivery = sync(store, task_id=task_id, snapshot=authority)
+                return require_delivery(delivery)
+        except (GitFailure, TransportError):
+            return dict(required=True, delivered=None, blocked=[], needs_attention=True, pending=True)
+    return dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
 
 
 def startup_sync(store, task_id):

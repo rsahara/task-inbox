@@ -69,11 +69,49 @@ class SignalTest(RuntimeCase):
         self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
         self.assertEqual(signals.sync(self.sb)['delivered'], 2)
 
+    def test_legacy_notices_reuse_the_confirmed_main_for_each_subscriber(self):
+        self.prepared()
+        signals.put(self.sa, 'source', 'run', value())
+        push, snapshot = self.sa.push, self.sa.snapshot
+        published = False
+        reads = 0
+        def write(*args, **kwargs):
+            nonlocal published
+            result = push(*args, **kwargs)
+            if args[0] == self.sa.ref:
+                published = True
+            return result
+        def read():
+            nonlocal reads
+            if published:
+                reads += 1
+            return snapshot()
+        with patch.object(self.sa, 'push', side_effect=write), patch.object(self.sa, 'snapshot', side_effect=read):
+            saved = runtime.publish(self.sa, 'save', 'source', 'run')
+        self.assertEqual(saved['notifications']['delivered'], 2)
+        self.assertEqual(reads, 1)
+
+    def test_legacy_inbox_read_failure_after_one_delivery_can_resume(self):
+        from task_runtime.store import GitFailure
+        self.prepared()
+        original = task_io.IOStore.optional
+        def read(stream, *args, **kwargs):
+            if stream.manifest['task_id'] == 'viewer':
+                raise GitFailure('inbox read unavailable', {'definite_rejection': False})
+            return original(stream, *args, **kwargs)
+        with patch.object(task_io.IOStore, 'optional', new=read):
+            saved = self.publish()
+        self.assertTrue(saved['notifications']['pending'])
+        self.assertIsNone(saved['notifications']['delivered'])
+        self.assertEqual(len(task_io.pending(self.sb, 'assessor')['messages']), 1)
+        self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
+        self.assertEqual(signals.sync(self.sb)['delivered'], 1)
+
     def test_partial_delivery_and_lost_response_recover_elsewhere(self):
         self.prepared()
         original = task_io.send
-        def interrupted(store, op, task, *args):
-            result = original(store, op, task, *args)
+        def interrupted(store, op, task, *args, **kwargs):
+            result = original(store, op, task, *args, **kwargs)
             if task == 'assessor':
                 raise TaskError('lost response')
             return result
