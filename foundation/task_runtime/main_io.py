@@ -32,7 +32,7 @@ def append(snapshot, task_id, message, changes=None):
     return {} if old is not None else {path: encode(message)}
 
 
-def complete_changes(snapshot, task_id, run, results):
+def complete_changes(snapshot, task_id, run, results, *, pending_only=False):
     from . import task_io
     if not isinstance(results, dict):
         raise TaskError('Input results must map captured message IDs to verified results')
@@ -47,7 +47,7 @@ def complete_changes(snapshot, task_id, run, results):
         path = task_io.receipt_path(task_id, mid, snapshot)
         previous = snapshot.json(path)
         if previous:
-            if previous['message_sha256'] != digest(source) or previous['result'] != value:
+            if previous['message_sha256'] != digest(source) or (not pending_only and previous['result'] != value):
                 raise TaskError('Message already completed with a different result')
             continue
         changes[path] = encode(dict(schema_version=2, task_id=task_id, message_id=mid,
@@ -140,10 +140,12 @@ def migrate(store, operation_id, *, drained=False, subscriptions=None):
     return store.transact(operation_id, request, apply)
 
 
-def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=True):
-    """Capture explicitly published files without touching worker HEAD or index."""
+def workspace_files(task_id, run_id, state, run, *, prefix='', include_signals=True):
+    """Select the working files eligible for the next publication."""
     work = Path(state['path'])
-    if not state.get('prepared') or state['generation'] != run['generation']:
+    if (not state.get('prepared') or state['generation'] != run['generation'] or
+            work.is_symlink() or not work.is_dir() or
+            git(work, 'rev-parse', '--show-toplevel') != str(work.resolve())):
         raise TaskError('Workspace is not prepared for this run')
     if not git(work, 'merge-base', '--is-ancestor', run['definition_commit'], 'HEAD', predicate=True):
         raise TaskError('Workspace definition ancestry changed')
@@ -164,17 +166,23 @@ def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=Tr
         paths.discard(path)
     if any(not runtime.allowed(task_id, run_id, p, run) for p in paths):
         raise TaskError("Work history or pending files cross the run's data/artifact boundary")
-    baseline = published_source(store, run)
-    changes = {}
     for path in paths:
-        if not include_signals and path.startswith(runtime.data_prefix(run, task_id) + 'signals/'):
+        if not path.startswith(prefix) or (not include_signals and path.startswith(runtime.data_prefix(run, task_id) + 'signals/')):
             continue
         target = work / path
         if target.is_symlink() or any(p.is_symlink() for p in target.parents if work in p.parents):
             raise TaskError('Run outputs cannot contain symlinks')
         if target.exists() and not target.is_file():
             raise TaskError('Run outputs must be regular files')
-        entry = store.blob(target.read_bytes()) if target.is_file() else None
+        yield path, target if target.is_file() else None
+
+
+def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=True):
+    """Capture explicitly published files without touching worker HEAD or index."""
+    baseline = published_source(store, run)
+    changes = {}
+    for path, target in workspace_files(task_id, run_id, state, run, include_signals=include_signals):
+        entry = store.blob(target.read_bytes()) if target else None
         if entry and target.stat().st_mode & 0o111:
             entry = ('100755', *entry[1:])
         if baseline.entries.get(path) != entry:

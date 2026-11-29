@@ -256,8 +256,11 @@ def sync(store, *, task_id=None, participant=None, snapshot=None):
             return changes, dict(required=bool(count), delivered=count, blocked=[], needs_attention=False)
         # The request binds the snapshot and source filter; replay never invents a delivery.
         operation = 'signal-sync-' + digest([snapshot.commit, task_id, participant])[:48]
-        return store.transact(operation, dict(kind='signal-sync', task_id=task_id, participant=participant,
-                                              observed=snapshot.commit), apply, accept_push=True, include_commit=True)
+        result, current, replayed = store.transact(operation, dict(kind='signal-sync', task_id=task_id,
+            participant=participant, observed=snapshot.commit), apply, accept_push=True, include_commit=True,
+            with_snapshot=True)
+        result['snapshot_commit'] = current.commit if replayed else result['authority_commit']
+        return result
     if not enabled(snapshot):
         return dict(required=False, delivered=0, blocked=[], needs_attention=False)
     subscriptions = snapshot.json(SUBSCRIPTIONS, {'subscriptions': []})['subscriptions']
@@ -473,7 +476,7 @@ def delivery_changes(snapshot, *, task_id=None, participant=None, run=None, conf
     return changes, count
 
 
-def check_output_evidence(store, run, local, *, source=None, workspace=None, touched=()):
+def check_output_evidence(store, run, local, *, source=None, authority=None, touched=()):
     """Check the confirmed bytes before a finish can bind its source."""
     from . import interfaces
     from .store import Snapshot
@@ -486,15 +489,16 @@ def check_output_evidence(store, run, local, *, source=None, workspace=None, tou
     if source is not None:
         values = catalog(source, task_id)
     elif confirmed:
-        folder = workspace / prefix
-        if any(p.is_symlink() for p in (folder, *folder.parents) if p == workspace or workspace in p.parents):
-            raise TaskError('Signal path cannot follow symlinks')
-        def files():
-            for entry in folder.rglob('*.json'):
-                if entry.is_symlink() or not entry.is_file():
-                    raise TaskError('Signal must be a regular file')
-                yield str(entry.relative_to(workspace)), entry.read_bytes()
-        values = _catalog(task_id, files())
+        from . import main_io
+        baseline = main_io.published_source(store, run, snapshot=authority)
+        files = {p: baseline.read(p) for p in baseline.entries if p.startswith(prefix) and p.endswith('.json')}
+        for name, target in main_io.workspace_files(task_id, run['run_id'], local, run, prefix=prefix):
+            if name.endswith('.json'):
+                if target:
+                    files[name] = target.read_bytes()
+                else:
+                    files.pop(name, None)
+        values = _catalog(task_id, files.items())
     else:
         return
     for sid, fingerprint in confirmed.items():

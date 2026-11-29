@@ -102,8 +102,13 @@ the same execution ID can retry the selection. Required output signal confirmati
 and their contents are checked against the run's pinned task definition and the
 submitted signal values before the runtime prepares a successful finish. Restoring
 the confirmed file lets the stopped run finish without launching a new worker. Bundled input IDs and results must also be valid before
-the runtime freezes the finish request. An invalid first result can be corrected.
-Once a finish candidate exists, recovery requires the result bound to that candidate.
+the runtime saves the finish preparation. The executor finishes the inputs that are still
+pending. If a concurrent worker already accepted the same message, its recorded outcome
+stays authoritative; the executor saves its remaining receipts and outputs together. A
+different message fingerprint is an error. Once prepared, the executor replays the saved
+request and output, even if the worker result file is changed or removed. Direct
+`run finish` callers can correct input receipts before their first push candidate
+while keeping the frozen output and all other finish arguments.
 A surviving exit marker with
 missing workspace state also leaves the selection open for repair.
 
@@ -209,8 +214,8 @@ adapter or policy requires reconciling that invocation before using a new one.
 Selection saves a random run ID and the input plan at its allocation commit.
 Admission and finish use `start-<run_id>` and `finish-<run_id>`. Retries
 reconcile the original start receipt before using the run and search only
-its lifetime, even with a caller-supplied execution ID. Finish outstanding
-invocations with their current writer, then switch all writers together.
+its lifetime, even with a caller-supplied execution ID. To upgrade writers with
+saved publication attempts, follow the [one-time publication cutover](task-runtime.md#upgrading-saved-publication-preparations).
 
 A previously finished step is read back, its signal delivery and normal cleanup
 are reconciled, and it is never relaunched. A surviving local

@@ -630,9 +630,11 @@ def checkpoint_ref(store, ref, source):
     return expected
 
 
-def publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", discard_output=False, completion_record=None, input_results=None):
+def publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", discard_output=False, completion_record=None,
+            input_results=None, pending_inputs_only=False):
     result, authority, receipt_observed = _publish(store, operation_id, task_id, run_id, outcome=outcome,
-                      summary=summary, discard_output=discard_output, completion_record=completion_record, input_results=input_results)
+                      summary=summary, discard_output=discard_output, completion_record=completion_record,
+                      input_results=input_results, pending_inputs_only=pending_inputs_only)
     from . import signals
     delivery = signals.after_publication(store, task_id, authority, result, receipt_observed)
     if outcome:
@@ -642,13 +644,17 @@ def publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", d
 
 
 def publication_request(task_id, run_id, *, outcome=None, summary="", discard_output=False,
-                        completion_record=None, input_results=None):
+                        completion_record=None, input_results=None, pending_inputs_only=False):
     if outcome not in (None, "succeeded", "failed", "cancelled"):
         raise TaskError("Invalid run outcome")
     if discard_output and outcome not in ("failed", "cancelled"):
         raise TaskError("Only failed or cancelled runs can finish without adopting their output")
     request = dict(kind="run-finish" if outcome else "run-publish", task_id=task_id,
                    run_id=run_id, outcome=outcome, summary=summary, discard_output=discard_output)
+    if pending_inputs_only:
+        if not outcome:
+            raise TaskError('Only a finish can accept the remaining pending inputs')
+        request['pending_inputs_only'] = True
     if input_results is not None:
         if not outcome:
             raise TaskError('Input completions can be bundled only with finish')
@@ -660,31 +666,52 @@ def publication_request(task_id, run_id, *, outcome=None, summary="", discard_ou
     return request
 
 
-def prepared_publication(store, operation_path, request, snapshot):
-    if not operation_path.is_file():
+def read_preparation(operation_path):
+    try:
+        saved = json.loads(operation_path.read_text())
+    except FileNotFoundError:
         return None
-    saved = json.loads(operation_path.read_text())
-    if saved['request_hash'] != digest(request):
-        raise TaskError('Operation ID was already used for another publication')
-    from . import main_io, signals
-    if request.get('outcome') == 'succeeded' and main_io.enabled(snapshot):
-        run = load_run(snapshot, request['task_id'], request['run_id'])[2]
-        source = Snapshot(store, saved['source_head'])
-        try:
-            signals.check_output_evidence(store, run, saved.get('local_confirmation', {}),
-                                          source=source, touched=saved['touched'])
-        except (TaskError, ValueError):
-            # Older versions froze invalid output before creating a push candidate.
-            # The operation journal is written before any authority push.
-            if (store.local / 'operations' / operation_path.name).exists():
-                raise
-            return None
+    original = saved.get('request')
+    if original is None:
+        raise TaskError('Run migrate-publications on the owning checkout before using this preparation')
+    if digest(original) != saved['request_hash']:
+        raise TaskError('Stored publication request does not match its fingerprint')
     return saved
 
 
-def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", discard_output=False, completion_record=None, input_results=None):
+def has_publication_candidate(store, operation_id):
+    journal = store.local / 'operations' / (operation_id + '.json')
+    pin = 'refs/task-runtime-pending/' + store.local.name + '/' + operation_id
+    return journal.exists() or git(store.repo, 'show-ref', '--verify', '--quiet', pin, predicate=True)
+
+
+def prepared_publication(store, operation_path, request):
+    saved = read_preparation(operation_path)
+    if saved is None:
+        return None
+    if digest(request) != saved['request_hash']:
+        # The source stays frozen. Only input receipts are amendable before the first candidate.
+        fixed = {k: v for k, v in saved['request'].items() if k != 'input_results'}
+        updated = {k: v for k, v in request.items() if k != 'input_results'}
+        if (request['kind'] != 'run-finish' or digest(fixed) != digest(updated)
+                or has_publication_candidate(store, operation_path.stem)):
+            raise TaskError('Operation ID was already used for another publication')
+    return saved
+
+
+def finish_inputs(snapshot, run, request, local):
+    """Build receipts from the explicit results, or the results staged for successful finish."""
+    from . import main_io
+    results = request.get('input_results', local.get('input_results', {}) if request['outcome'] == 'succeeded' else {})
+    return main_io.complete_changes(snapshot, run['task_id'], run, results,
+                                    pending_only=request.get('pending_inputs_only', False))
+
+
+def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", discard_output=False, completion_record=None,
+             input_results=None, pending_inputs_only=False):
     request = publication_request(task_id, run_id, outcome=outcome, summary=summary, discard_output=discard_output,
-                                  completion_record=completion_record, input_results=input_results)
+                                  completion_record=completion_record, input_results=input_results,
+                                  pending_inputs_only=pending_inputs_only)
     state_path = local_state(store, task_id, run_id)
     # Replays must reconcile the original candidate even after termination or
     # workspace removal; never regenerate the requested operation's source.
@@ -702,8 +729,13 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 raise TaskError("Operation ID was already used for another request")
             return dict(receipt["result"], operation_id=operation_id, committed=True,
                         authority_commit=snapshot.introduced_at(receipt_path)), snapshot, True
-        preparation = prepared_publication(store, operation_path, request, snapshot)
+        preparation = prepared_publication(store, operation_path, request)
         if preparation is not None:
+            if preparation['request_hash'] != digest(request):
+                run = check(store, task_id, run_id, snapshot=snapshot)
+                finish_inputs(snapshot, run, request, preparation.get('local_confirmation', {}))
+                preparation.update(request=request, request_hash=digest(request))
+                atomic_json(operation_path, preparation)
             if preparation["has_checkpoint"]:
                 store.fetch(preparation["work_ref"])
             source = Snapshot(store, preparation["source_head"])
@@ -711,14 +743,13 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             run = check(store, task_id, run_id, snapshot=snapshot)
             previous_work_ref = None
             workspace_evidence_id = None
+            state = json.loads(state_path.read_text()) if state_path.exists() and not discard_output else None
             if outcome:
                 from . import completion
                 completion.finish(run, outcome, completion_record)
-                if input_results is not None:
-                    # A rejected input must not freeze an operation that has never been sent.
-                    main_io.complete_changes(snapshot, task_id, run, input_results)
-            if state_path.exists() and not discard_output:
-                state = json.loads(state_path.read_text())
+                if authority_inbox:
+                    finish_inputs(snapshot, run, request, state or {})
+            if state is not None:
                 workspace_evidence_id = state.get('workspace_evidence_id')
                 source, touched = source_snapshot(store, task_id, run_id, state, run,
                                                   include_signals=outcome == 'succeeded', snapshot=snapshot)
@@ -737,10 +768,10 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 # even when the publishing clone and its snapshot are gone.
                 source, touched = (snapshot if authority_inbox else
                                    Snapshot(store, run["source_head"])), set()
-            preparation = {"request_hash": digest(request), "source_head": source.commit,
+            preparation = {"request": request, "request_hash": digest(request), "source_head": source.commit,
                            "previous_source": run["source_head"], "generation": run["generation"],
                            "touched": sorted(touched), "work_ref": run["work_ref"],
-                           "has_checkpoint": state_path.exists() and not discard_output and not authority_inbox,
+                           "has_checkpoint": state is not None and not authority_inbox,
                            # An exposed checkpoint can leave workspaces in
                            # other clones; this clone cannot confirm their GC.
                            "workspace_history_unobserved": (outcome is None or discard_output or
@@ -754,8 +785,8 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 from . import task_io
                 preparation['cleanup']['io_manifest'] = task_io.finish_manifest(store, run, beat)
             if authority_inbox:
-                preparation['local_confirmation'] = state if state_path.exists() and not discard_output else {}
-                preparation['workspace_head'] = git(Path(state['path']), 'rev-parse', 'HEAD') if state_path.exists() and not discard_output else None
+                preparation['local_confirmation'] = state or {}
+                preparation['workspace_head'] = git(Path(state['path']), 'rev-parse', 'HEAD') if state is not None else None
                 if 'cleanup' in preparation:
                     preparation['cleanup']['work_head'] = store.remote_tip(run['work_ref'])
             atomic_json(operation_path, preparation)
@@ -802,9 +833,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 changes.update(notifications)
                 run['notifications_saved'] = count
                 if outcome:
-                    results = input_results if input_results is not None else (
-                        preparation.get('local_confirmation', {}).get('input_results', {}) if outcome == 'succeeded' else {})
-                    changes.update(main_io.complete_changes(snapshot, task_id, run, results))
+                    changes.update(finish_inputs(snapshot, run, request, preparation.get('local_confirmation', {})))
                 run['workspace_head'] = preparation.get('workspace_head')
                 run['main_inbox_protocol'] = 1
             updated = dict(snapshot.entries)

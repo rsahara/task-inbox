@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import task_runtime_test as fixtures
 import task_lease_test as shared
-from task_runtime import execution, git_support, interfaces, leases, lifecycle, main_io, maintenance, runtime, signals, task_io
+from task_runtime import execution, git_support, interfaces, leases, lifecycle, main_io, maintenance, publication_migration, runtime, signals, task_io
 from task_runtime.store import CONTROL, GitFailure, TaskError, atomic_json, digest
 
 
@@ -36,6 +36,180 @@ class ExecutionTest(fixtures.RuntimeCase):
 
     def execute(self, operation='invocation', tasks=None, store=None, **kwargs):
         return execution.execute(store or self.sa, operation, tasks or ['t'], 'worker', str(self.worker), **kwargs)
+
+    def result_file(self, run_id):
+        local = json.loads(runtime.local_state(self.sa, 't', run_id).read_text())
+        return Path(local['path']).parent / 'result.json'
+
+    def stop_before_finish(self, *, input_results=None, multi=False):
+        self.add('t', max_runners=2 if multi else 1, interface=declaration('manual' if multi else 'inbox'))
+        signals.enable(self.sa, 'signals')
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        self.send(mid='two')
+        self.script("""import json, sys
+from pathlib import Path
+c = json.loads(Path(sys.argv[1]).read_text())
+run = c['run']
+data = Path(c['workspace']) / run['data_path']
+data.mkdir(parents=True, exist_ok=True)
+(data / 'report.txt').write_text('original report')
+result = {k: run[k] for k in ('task_id', 'run_id', 'generation')}
+result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
+""" + ('result["input_results"] = ' + repr(input_results) + '\n' if input_results is not None else '')
+                    + "Path(c['result_path']).write_text(json.dumps(result))\n")
+        with patch.object(runtime, 'publish', side_effect=TaskError('before finish')), self.assertRaisesRegex(TaskError, 'before finish'):
+            self.execute('original', force=multi)
+        return runtime.list_runs(self.sb.snapshot(), 't')[0]
+
+    def old_preparation(self, run, *, pending=False):
+        rid = run['run_id']
+        args = execution.finish_arguments(execution.worker_result(self.result_file(rid), run))
+        del args['pending_inputs_only']
+        failure = patch.object(self.sa, 'push' if pending else 'transact', side_effect=KeyboardInterrupt)
+        with failure, self.assertRaises(KeyboardInterrupt):
+            runtime.publish(self.sa, 'finish-' + rid, 't', rid, **args)
+        path = self.sa.local / 'publications' / ('finish-' + rid + '.json')
+        saved = json.loads(path.read_text())
+        del saved['request']
+        atomic_json(path, saved)
+        return path, saved
+
+    def test_cutover_converts_an_unsent_finish_and_reuses_the_frozen_report(self):
+        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
+        rid = run['run_id']
+        path, old = self.old_preparation(run)
+        self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'invalid_executor_result')
+        head = self.sb.snapshot().commit
+        with self.assertRaisesRegex(TaskError, 'drained'):
+            publication_migration.migrate(self.sa)
+        self.assertEqual(publication_migration.migrate(self.sa, drained=True),
+                         dict(converted=1, archived=0, blocked=[], needs_attention=False))
+        self.assertEqual(self.sb.snapshot().commit, head)
+        self.assertEqual(json.loads(path.read_text())['source_head'], old['source_head'])
+        self.assertEqual(json.loads((self.sa.local / 'publications-before-cutover' / path.name).read_text()), old)
+        self.assertEqual(publication_migration.migrate(self.sa, drained=True)['converted'], 0)
+        report = self.result_file(rid).parent / 'work' / run['data_path'] / 'report.txt'
+        report.write_text('later edit')
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            done = self.execute('new-id')
+        self.assertEqual(done['steps'][0]['outcome'], 'succeeded')
+        self.assertEqual(self.sb.snapshot().read(run['data_path'] + '/report.txt'), b'original report')
+
+    def test_cutover_on_a_fresh_checkout_uses_no_remote_or_new_operation(self):
+        self.git(self.a, 'remote', 'set-url', 'origin', str(self.base / 'absent-remote'))
+        result = self.command(sys.executable, str(fixtures.ROOT / 'bin/task-inbox'), '--repo', str(self.a),
+                              'migrate-publications', '--confirm-writers-drained')
+        self.assertEqual(json.loads(result.stdout), dict(converted=0, archived=0, blocked=[], needs_attention=False))
+
+    def test_cutover_retains_an_unverifiable_request_until_only_its_run_is_reset(self):
+        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
+        rid = run['run_id']
+        path, old = self.old_preparation(run)
+        result = self.result_file(rid)
+        atomic_json(result, dict(json.loads(result.read_text()), summary='changed'))
+        task_io.complete(self.sb, 'already-accepted', 't', rid, 'one', {'status': 'failed'})
+        blocked = publication_migration.migrate(self.sa, drained=True)
+        self.assertTrue(blocked['needs_attention'])
+        self.assertEqual(blocked['blocked'][0]['operation_id'], path.stem)
+        self.assertEqual(json.loads(path.read_text()), old)
+        runtime.recover(self.sb, 'reset-old-run', 't', rid, stopped=True, settled=True, evidence='fixture verified')
+        self.assertEqual(publication_migration.migrate(self.sa, drained=True)['archived'], 1)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.git(self.a, 'show', old['source_head'] + ':' + run['data_path'] + '/report.txt'), 'original report')
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'failed')
+        self.assertEqual([m['id'] for m in task_io.pending(self.sb, 't')['messages']], ['two'])
+        self.assertIsNone(runtime.load_task(self.sb.snapshot(), 't')[1]['slots']['1']['run_id'])
+
+    def test_cutover_waits_for_the_exact_old_push_candidate(self):
+        run = self.stop_before_finish()
+        path, old = self.old_preparation(run, pending=True)
+        journal = self.sa.local / 'operations' / path.name
+        pending = json.loads(journal.read_text())['pending']
+        self.assertTrue(publication_migration.migrate(self.sa, drained=True)['needs_attention'])
+        self.assertEqual(json.loads(path.read_text()), old)
+        self.assertEqual(json.loads(journal.read_text())['pending'], pending)
+        # The transaction pins a candidate before writing its journal.
+        retained = journal.with_suffix('.held')
+        journal.rename(retained)
+        self.assertTrue(publication_migration.migrate(self.sa, drained=True)['needs_attention'])
+        retained.rename(journal)
+        self.sa.push(self.sa.ref, pending['candidate'], pending['expected'])
+        self.assertEqual(publication_migration.migrate(self.sa, drained=True)['archived'], 1)
+        self.assertEqual(self.sb.snapshot().commit, pending['candidate'])
+
+    def test_missing_workspace_and_invalid_exit_code_never_acknowledge_inputs(self):
+        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
+        state = runtime.local_state(self.sa, 't', run['run_id'])
+        work = Path(json.loads(state.read_text())['path'])
+        moved = work.with_name('moved')
+        work.rename(moved)
+        self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'invalid_executor_result')
+        moved.rename(work)
+        marker = state.with_suffix('.execution.json')
+        atomic_json(marker, dict(json.loads(marker.read_text()), exit_code=False))
+        for caller in ('original', 'new'):
+            with self.assertRaises(execution.InvalidExecutorResult):
+                self.execute(caller)
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'pending')
+
+    def test_finished_authority_wins_when_local_evidence_disappears(self):
+        run = self.stop_before_finish()
+        rid = run['run_id']
+        state = runtime.local_state(self.sa, 't', rid)
+        read_result = execution.stopped_result
+        def finish_during_read(*args):
+            if not state.exists():
+                return read_result(*args)
+            runtime.recover(self.sb, 'settle', 't', rid, stopped=True, settled=True, evidence='fixture')
+            state.rename(state.with_suffix('.held'))
+            return read_result(*args)
+        select = execution.select
+        def finish_after_selection(*args, **options):
+            choice = select(*args, **options)
+            during_read.side_effect = finish_during_read
+            return choice
+        with patch.object(execution, 'stopped_result', wraps=read_result) as during_read, patch.object(
+                execution, 'select', side_effect=finish_after_selection):
+            result = self.execute('new')
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=rid, outcome='lost')])
+
+    def test_executor_finishes_remaining_inputs_when_another_runner_accepted_one(self):
+        run = self.stop_before_finish(multi=True)
+        rid = run['run_id']
+        main_io.stage_results(self.sa, 't', rid, {k: {'status': 'succeeded'} for k in ('one', 'two')})
+        self.start('other', store=self.sb)
+        transact = self.sa.transact
+        def accept_during_finish(op, request, apply, **options):
+            if request['kind'] == 'run-finish':
+                task_io.complete(self.sb, 'other-result', 't', 'other', 'one', {'status': 'failed'})
+            return transact(op, request, apply, **options)
+        with patch.object(self.sa, 'transact', side_effect=accept_during_finish), patch.object(
+                lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            result = self.execute('new-id', force=True)
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=rid, outcome='succeeded')])
+        snapshot = self.sb.snapshot()
+        one, two = [snapshot.json(task_io.receipt_path('t', mid, snapshot)) for mid in ('one', 'two')]
+        self.assertEqual((one['run_id'], one['result']), ('other', {'status': 'failed'}))
+        self.assertEqual((two['run_id'], two['result']), (rid, {'status': 'succeeded'}))
+
+    def test_explicit_finish_can_correct_only_inputs_before_its_candidate_is_sent(self):
+        run = self.stop_before_finish()
+        rid = run['run_id']
+        results = {'one': {'status': 'succeeded'}}
+        with patch.object(self.sa, 'transact', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            runtime.publish(self.sa, 'explicit-finish', 't', rid, outcome='succeeded', input_results=results)
+        report = self.result_file(rid).parent / 'work' / run['data_path'] / 'report.txt'
+        report.write_text('later edit')
+        task_io.complete(self.sb, 'other-result', 't', rid, 'one', {'status': 'failed'})
+        with self.assertRaisesRegex(TaskError, 'another publication'):
+            runtime.publish(self.sa, 'explicit-finish', 't', rid, outcome='cancelled', input_results={})
+        with patch.object(self.sa, 'push', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            runtime.publish(self.sa, 'explicit-finish', 't', rid, outcome='succeeded', input_results={})
+        with self.assertRaisesRegex(TaskError, 'another publication'):
+            runtime.publish(self.sa, 'explicit-finish', 't', rid, outcome='succeeded', input_results=results)
+        runtime.publish(self.sa, 'explicit-finish', 't', rid, outcome='succeeded', input_results={})
+        self.assertEqual(self.sb.snapshot().read(run['data_path'] + '/report.txt'), b'original report')
 
     def script(self, text):
         self.worker.write_text('#!' + sys.executable + '\n' + text)
@@ -133,15 +307,16 @@ class ExecutionTest(fixtures.RuntimeCase):
             self.assertEqual(execution.plan(self.sb, ['t'])['decisions'][0]['reason'], 'busy')
             choice = execution.plan(self.sa, ['t'])['decisions'][0]
             self.assertEqual(choice['reason'], 'finish_pending')
-            path = execution.stopped_result(self.sa, self.sa.snapshot(), 't', choice['finish_run_id'])
+            path = self.result_file(choice['finish_run_id'])
             original = json.loads(path.read_text())
             atomic_json(path, dict(original, summary='different request'))
-            self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'invalid_executor_result')
-            atomic_json(path, original)
+            self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'finish_pending')
+            path.unlink()
             result = self.execute('new-trigger')
         launch.assert_called_once()
         self.assertEqual(result['steps'], [dict(task_id='t', run_id=choice['finish_run_id'], outcome='succeeded')])
         self.assertEqual(result['next']['decisions'][0]['reason'], 'inbox_empty')
+        self.assertEqual(runtime.load_run(self.sb.snapshot(), 't', choice['finish_run_id'])[2]['summary'], original['summary'])
 
     def test_pending_finish_uses_its_original_result_before_inspecting_new_input(self):
         self.setup_tasks('t', 'other')
@@ -151,7 +326,7 @@ class ExecutionTest(fixtures.RuntimeCase):
             self.execute('original', completion_contracts={'t': {'required': ['git'], 'context': {}}})
         choice = execution.plan(self.sa, ['t'])['decisions'][0]
         run_id = choice['finish_run_id']
-        path = execution.stopped_result(self.sa, self.sa.snapshot(), 't', run_id)
+        path = self.result_file(run_id)
         valid = path.read_bytes()
         wrong = json.loads(valid)
         wrong['task_id'] = 'another-task'
@@ -299,15 +474,19 @@ class ExecutionTest(fixtures.RuntimeCase):
                 saved = publish(store, operation_id, task_id, run_id, **kwargs)
             signals.subscribe(self.sb, 'late', 'source', 't', signal_id='data-a', initial='current')
 
-            def recover_before_delivery(store, **options):
+            def recover_after_delivery(store, **options):
+                self.assertEqual(sync(self.sb, **options)['delivered'], 1)
                 runtime.recover(self.sb, 'stop', task_id, run_id, stopped=True, settled=True, evidence='fixture')
+                task_io.send(self.sb, 'late-work', 't', 'after-receipt', 'work', {})
                 return sync(store, **options)
-            notify.side_effect = recover_before_delivery
+            notify.side_effect = recover_after_delivery
             return saved
 
         with patch.object(signals, 'sync', wraps=sync) as notify, patch.object(runtime, 'publish', side_effect=lose_finish):
             result = self.execute()
-        self.assertEqual(result['next']['commit'], result['notifications']['authority_commit'])
+        self.assertNotEqual(result['next']['commit'], result['notifications']['authority_commit'])
+        self.assertEqual(result['next']['commit'], result['notifications']['snapshot_commit'])
+        self.assertIn('after-receipt', result['next']['decisions'][0]['message_ids'])
         self.assertEqual(result['notifications']['delivered'], 1)
         self.assertEqual(result['steps'][0]['outcome'], 'lost')
         self.assertEqual(result['reason'], 'finish_superseded')
@@ -590,7 +769,7 @@ Path(context['result_path']).write_text(json.dumps(result))
         self.assertEqual(done['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
         self.assertEqual(task_io.pending(self.sb, 't')['messages'], [])
 
-    def test_missing_required_output_can_be_repaired_before_finishing_the_original_run(self):
+    def test_repaired_required_output_can_finish_with_ignored_scratch_files(self):
         from task_main_inbox_test import interface, signal
 
         self.add('t', interface=interface(required=True))
@@ -610,11 +789,14 @@ Path(context['result_path']).write_text(json.dumps(result))
         with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
             with self.assertRaises(execution.InvalidExecutorResult):
                 self.execute('fresh')
-            signals.put(self.sa, 't', run['run_id'], dict(signal(), task_id='t'))
+            relative = signals.put(self.sa, 't', run['run_id'], dict(signal(), task_id='t'))['path']
+            (self.a / '.git/info/exclude').write_text('scratch.json\n')
+            workspace = self.result_file(run['run_id']).parent / 'work'
+            (workspace / relative).with_name('scratch.json').write_text('ignored scratch')
             done = self.execute('fresh')
         self.assertEqual(done['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
 
-    def test_corrected_signal_reopens_a_finish_that_was_never_sent(self):
+    def test_invalid_output_is_repairable_before_a_finish_is_prepared(self):
         from task_main_inbox_test import interface, signal
 
         self.add('t', interface=interface(required=True))
@@ -647,11 +829,6 @@ Path(context['result_path']).write_text(json.dumps(result))
         with self.assertRaisesRegex(TaskError, 'Confirmed signal changed'):
             runtime.publish(self.sa, op, 't', rid, **args)
         self.assertFalse(saved.exists())
-        self.assertFalse(journal.exists())
-        # Old versions could save this invalid preparation before a push candidate existed.
-        with patch.object(signals, 'check_output_evidence'), patch.object(self.sa, 'transact', side_effect=OSError), self.assertRaises(OSError):
-            runtime.publish(self.sa, op, 't', rid, **args)
-        self.assertTrue(saved.exists())
         self.assertFalse(journal.exists())
         target.unlink()
         signals.put(self.sa, 't', rid, output)
