@@ -68,8 +68,8 @@ python3 /path/to/task-inbox/bin/task-inbox --operation-id wake-request-123 io wa
 ```
 
 The payload must be a JSON object of at most 256 KiB. Store larger artifacts in
-Git and reference their commit/path/hash. Reusing a message ID with different
-content is rejected. Keep a stable operation ID for each mutation and reuse it
+Git and reference their commit/path/hash. Reusing a message ID requires the same
+canonical JSON content, including the types of the payload values. Keep a stable operation ID for each mutation and reuse it
 when retrying an unknown outcome. Confirm delivery before starting a consumer.
 
 `wake` acquires a normal run slot. On `action=start`, the caller begins with

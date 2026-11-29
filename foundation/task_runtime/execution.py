@@ -143,7 +143,7 @@ def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None,
             try:
                 result = stopped_result(store, snapshot, task_id, slot['run_id'])
             except InvalidExecutorResult:
-                stopped = dict(ready=False, reason='invalid_executor_result')
+                stopped = dict(ready=False, reason='invalid_executor_result', needs_attention=True)
                 continue
             if result:
                 stopped = dict(ready=True, reason='finish_pending', finish_run_id=slot['run_id'])
@@ -206,6 +206,9 @@ def select(store, execution_id, index, task_ids, *, condition_adapter, force, us
         decision = plan(store, task_ids, condition_adapter=condition_adapter,
                         force=force, snapshot=snapshot, used=used)
         target = next((d for d in decision['decisions'] if d['ready']), None)
+        if not target and decision['decisions'][0].get('needs_attention'):
+            # Do not freeze an idle selection while the original result needs repair.
+            raise InvalidExecutorResult('Stopped executor result is missing or invalid; the run and its inputs are retained')
         if target and 'finish_run_id' in target:
             return {}, dict(plan=decision, task_id=target['task_id'], run_id=target['finish_run_id'], finish_only=True)
         run_id = store.new_id(snapshot.commit, 'execute-', operation_prefix=None) if target else None

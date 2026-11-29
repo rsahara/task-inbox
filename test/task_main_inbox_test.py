@@ -88,9 +88,9 @@ class MainInboxTest(RuntimeCase):
             task_io.send(self.sb, 'concurrent', 'viewer', 'out', 'work', {'different': True})
             return push(ref, candidate, expected)
         with patch.object(self.sa, 'push', side_effect=race), self.assertRaises(task_io.MessageConflict):
-            task_io.forward(self.sa, 'transfer', 'source', 'one', 'input', 'viewer', 'out', 'work', {})
+            task_io.forward(self.sa, 'transfer', 'source', 'one', 'input', 'viewer', 'out', 'work', {'different': 1})
         self.assertEqual(task_io.status(self.sb, 'source', 'input')['status'], 'pending')
-        self.assertEqual(task_io.message(self.sb, 'viewer', 'out')[0]['payload'], {'different': True})
+        self.assertIs(task_io.message(self.sb, 'viewer', 'out')[0]['payload']['different'], True)
 
     def test_separate_input_acknowledgement_stays_pending_until_accepted(self):
         task_io.send(self.sa, 'send', 'source', 'input', 'work', {})

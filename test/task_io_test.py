@@ -85,7 +85,7 @@ class TaskIOTest(fixtures.RuntimeCase):
         task_io.send(self.sa, 'existing', 'target', 'occupied', 'work', {'other': True})
         for mid in ('one', 'two'):
             with self.assertRaises(task_io.MessageConflict):
-                task_io.forward(self.sa, 'forward-' + mid, 't', 'r', mid, 'target', 'occupied', 'work', {})
+                task_io.forward(self.sa, 'forward-' + mid, 't', 'r', mid, 'target', 'occupied', 'work', {'other': 1})
             self.assertEqual(task_io.status(self.sb, 't', mid)['status'], 'pending')
         task_io.forward(self.sa, 'corrected', 't', 'r', 'one', 'target', 'free', 'work', {})
         task_io.complete(self.sa, 'failed', 't', 'r', 'two', {'status': 'failed'})

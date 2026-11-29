@@ -93,7 +93,9 @@ requires a retry. `--check` does not run signal
 sync, write shared refs, admit a run or start a worker. A condition adapter is trusted
 to be read-only. A stopped executor with missing or invalid terminal evidence
 is reported as ineligible with reason `invalid_executor_result`. Other selected
-tasks are still evaluated.
+tasks are still evaluated. Executing that task reports a command error (exit
+status 1) and keeps its inputs and slot. Once the original evidence is restored,
+the same execution ID can retry the selection.
 
 Normal execution synchronizes signals, selects the first eligible task, persists
 the caller intent with the existing operation-receipt protocol, admits a run,

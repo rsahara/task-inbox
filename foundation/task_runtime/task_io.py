@@ -189,7 +189,7 @@ def send(store, operation_id, task_id, message_id, kind, payload, *, authority=N
     path = 'messages/' + message_id + '.json'
     def apply(snapshot):
         prior = snapshot.json(path)
-        if prior and prior != message:
+        if prior is not None and encode(prior) != encode(message):
             raise MessageConflict('Message ID already used with different content')
         return ({path: encode(message)} if not prior else {}), message
     result = stream.transact(operation_id, dict(kind='io-send', message=message), apply, accept_push=True, include_commit=True)
@@ -360,7 +360,7 @@ def forward(store, operation_id, task_id, run_id, message_id, destination_task,
         send_id = digest(dict(kind='io-forward-send', operation_id=operation_id))
         send(store, send_id, destination_task, destination_message_id, kind, payload, authority=snapshot)
         saved, _ = message(store, destination_task, destination_message_id, authority=snapshot)
-        if saved != outgoing:
+        if encode(saved) != encode(outgoing):
             raise MessageConflict('Forwarded message differs from the requested envelope')
 
     return _complete(store, operation_id, task_id, run_id, message_id, result, request=request, before_result=deliver)

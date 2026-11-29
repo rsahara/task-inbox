@@ -140,6 +140,8 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
         path.unlink()
         self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
+        with self.assertRaisesRegex(execution.InvalidExecutorResult, 'missing or invalid'):
+            self.execute('next-trigger')
         malformed = json.loads(valid)
         malformed['completion']['steps']['git']['status'] = []
         path.write_text(json.dumps(malformed))
@@ -364,6 +366,9 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.setup_tasks(); self.send(); self.script('pass\n')
         with self.assertRaisesRegex(TaskError, 'result file'):
             self.execute()
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')), self.assertRaisesRegex(
+                execution.InvalidExecutorResult, 'missing or invalid'):
+            self.execute('new-trigger')
         run = runtime.list_runs(self.sa.snapshot(), 't')[0]
         self.assertEqual(run['status'], 'running')
         self.assertEqual(len(task_io.pending(self.sa, 't')['messages']), 1)

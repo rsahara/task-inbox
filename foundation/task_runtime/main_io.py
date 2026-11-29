@@ -27,7 +27,7 @@ def append(snapshot, task_id, message, changes=None):
         old = json.loads(raw) if isinstance(raw, bytes) else None
     else:
         old = snapshot.json(path)
-    if old is not None and old != message:
+    if old is not None and encode(old) != encode(message):
         raise MessageConflict('Message ID already used with different content')
     return {} if old is not None else {path: encode(message)}
 
