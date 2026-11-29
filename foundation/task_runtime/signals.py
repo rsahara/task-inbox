@@ -76,17 +76,17 @@ def read_value(snapshot, name):
     return validate(value, identity(value.get('task_id'), 'source task ID'))
 
 
-def put(store, task_id, run_id, value):
+def put(store, task_id, run_id, value, *, snapshot=None):
     state = runtime.local_state(store, task_id, run_id)
     with store.lock(state.with_suffix('.lock')):
-        return _put(store, task_id, run_id, value)
+        return _put(store, task_id, run_id, value, snapshot=snapshot)
 
 
-def _put(store, task_id, run_id, value):
+def _put(store, task_id, run_id, value, *, snapshot=None):
     value = validate(value, task_id)
-    snapshot = store.snapshot()
+    snapshot = snapshot or store.snapshot()
     require_enabled(snapshot)
-    run = runtime.check(store, task_id, run_id)
+    run = runtime.check(store, task_id, run_id, snapshot=snapshot)
     state = runtime.local_state(store, task_id, run_id)
     if not state.is_file():
         raise TaskError('Prepare the run before updating signals')
@@ -237,10 +237,10 @@ def message_id(task_id, signal_id, revision):
     return 'signal-' + digest([task_id, signal_id, revision])[:64]
 
 
-def sync(store, *, task_id=None, participant=None):
+def sync(store, *, task_id=None, participant=None, snapshot=None):
     """Catch up to current main using inbox messages as the only delivery record."""
     from . import task_io
-    snapshot = store.snapshot()
+    snapshot = snapshot or store.snapshot()
     from . import main_io
     if main_io.enabled(snapshot):
         preview, count = delivery_changes(snapshot, task_id=task_id, participant=participant)
@@ -252,12 +252,13 @@ def sync(store, *, task_id=None, participant=None):
         # The request binds the snapshot and source filter; replay never invents a delivery.
         operation = 'signal-sync-' + digest([snapshot.commit, task_id, participant])[:48]
         return store.transact(operation, dict(kind='signal-sync', task_id=task_id, participant=participant,
-                                              observed=snapshot.commit), apply)
+                                              observed=snapshot.commit), apply, accept_push=True)
     if not enabled(snapshot):
         return dict(required=False, delivered=0, blocked=[], needs_attention=False)
     subscriptions = snapshot.json(SUBSCRIPTIONS, {'subscriptions': []})['subscriptions']
     if participant is not None:
         subscriptions = [s for s in subscriptions if participant in (s['task_id'], s['consumer'])]
+    config = snapshot.json(CONTROL + '/config.json')
     inboxes, blocked = {}, []
     delivered = selected = 0
     for producer in sorted({s['task_id'] for s in subscriptions}):
@@ -272,18 +273,45 @@ def sync(store, *, task_id=None, participant=None):
             for target in targets:
                 selected += 1
                 if target not in inboxes:
-                    inboxes[target] = task_io.IOStore(store, target).optional()
+                    inboxes[target] = task_io.IOStore(store, target, config=config).optional()
                 previous = inboxes[target].json('messages/' + mid + '.json')
                 try:
                     if previous:
-                        if previous != expected:
+                        if encode(previous) != encode(expected):
                             raise task_io.MessageConflict('Signal message identity collision')
                         continue
-                    task_io.send(store, mid, target, mid, KIND, payload)
+                    task_io.send(store, mid, target, mid, KIND, payload, authority=snapshot)
                     delivered += 1
                 except task_io.MessageConflict:
                     blocked.append(dict(task_id=target, message_id=mid, reason='message_id_conflict'))
     return dict(required=bool(selected), delivered=delivered, blocked=blocked, needs_attention=bool(blocked))
+
+
+def after_publication(store, task_id, authority, result, receipt_observed):
+    from . import main_io
+    from .store import GitFailure, Snapshot
+    from .transport import TransportError
+    if not enabled(authority):
+        return sync(store, task_id=task_id, snapshot=authority)
+    if not main_io.enabled(authority):
+        commit = result['authority_commit']
+        pending = dict(required=True, delivered=None, blocked=[], needs_attention=True, pending=True)
+        try:
+            # A replay already read the main that contains this publication and its current routes.
+            if not receipt_observed:
+                candidate = Snapshot(store, commit)
+                routes = candidate.json(SUBSCRIPTIONS, {}).get('subscriptions', [])
+                if not any(route['task_id'] == task_id for route in routes) or not catalog(candidate, task_id):
+                    return dict(required=False, delivered=0, blocked=[], needs_attention=False)
+                authority = store.snapshot()
+                if not store.contains(authority.commit, commit):
+                    return pending
+            if not main_io.enabled(authority):
+                delivery = sync(store, task_id=task_id, snapshot=authority)
+                return require_delivery(delivery)
+        except (GitFailure, TransportError):
+            return pending
+    return dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
 
 
 def startup_sync(store, task_id):

@@ -37,6 +37,106 @@ class MainInboxTest(RuntimeCase):
     def finish(self, rid, **kwargs):
         return runtime.publish(self.sa, 'finish-' + rid, 'source', rid, outcome='succeeded', **kwargs)
 
+    def test_unaccepted_publication_remains_replayable_after_another_preparation_and_gc(self):
+        work = self.run_source('one', [])
+        path = 'tasks/source/data/report.txt'
+        self.output(work, path, b'original')
+        with patch.object(self.sa, 'push', return_value=None):
+            runtime.publish(self.sa, 'first', 'source', 'one')
+        self.output(work, path, b'changed')
+        with patch.object(self.sa, 'push', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            runtime.publish(self.sa, 'second', 'source', 'one')
+        git(self.a, 'prune', '--expire=now')
+        runtime.publish(self.sa, 'first', 'source', 'one')
+        self.assertEqual(self.sb.snapshot().read(path), b'original')
+
+    def test_replayed_finish_collects_the_run_and_preserves_a_different_local_snapshot(self):
+        work = self.run_source('one', [])
+        path = 'tasks/source/data/report.txt'
+        self.output(work, path, b'original')
+        with patch.object(self.sa, 'push', return_value=None):
+            self.finish('one')
+        self.output(work, path, b'unpublished')
+        with patch.object(self.sa, 'push', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            runtime.publish(self.sa, 'other', 'source', 'one')
+        self.output(work, path, b'original')
+        git(self.a, 'prune', '--expire=now')
+        self.finish('one')
+        snapshot = self.sb.snapshot()
+        self.assertEqual(snapshot.read(path), b'original')
+        self.assertIsNone(runtime.load_task(snapshot, 'source')[1]['slots']['1']['run_id'])
+        record = runtime.run_path('source', 'one', snapshot) + '/run.json'
+        self.assertNotIn(record, snapshot.entries)
+        self.assertFalse(work.exists())
+        self.assertFalse(runtime.local_state(self.sa, 'source', 'one').exists())
+        ref = 'refs/task-runtime-snapshots/' + self.sa.local.name + '/source/one'
+        self.assertEqual(git(self.a, 'show', ref + ':' + path), 'unpublished')
+
+    def test_forward_is_one_push_and_missing_update_leaves_the_source_retryable(self):
+        task_io.send(self.sa, 'send', 'source', 'input', 'work', {})
+        self.run_source('one', [])
+        args = ('source', 'one', 'input', 'viewer', 'out', 'work', {'count': 1})
+        with patch.object(self.sa, 'push', return_value=None) as dropped:
+            task_io.forward(self.sa, 'first', *args)
+        dropped.assert_called_once()
+        self.assertEqual(task_io.status(self.sb, 'source', 'input')['status'], 'pending')
+        self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
+        self.finish('one')
+        self.run_source('two', [])
+        args = ('source', 'two', *args[2:])
+        with patch.object(self.sa, 'push', wraps=self.sa.push) as pushed:
+            completed = task_io.forward(self.sa, 'second', *args)
+        pushed.assert_called_once()
+        _, commit, parent = pushed.call_args.args
+        from task_runtime.store import Snapshot
+        for tree, present in [(Snapshot(self.sb, self.sb.fetch()), True), (Snapshot(self.sa, parent), False)]:
+            self.assertIs(bool(tree.json(main_io.inbox(tree, 'viewer') + 'out.json')), present)
+            self.assertIs(bool(tree.json(task_io.receipt_path('source', 'input', tree))), present)
+        self.assertEqual(self.sb.fetch(), commit)
+        self.assertEqual(completed['result'], dict(status='succeeded', destination_task='viewer', message_id='out'))
+        self.start('consumer', task='viewer')
+        task_io.complete(self.sb, 'consume', 'viewer', 'consumer', 'out', {'status': 'succeeded'})
+        self.finish('two')
+        self.assertEqual(task_io.forward(self.sb, 'second', *args), completed)
+        self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
+        with self.assertRaisesRegex(TaskError, 'another request'):
+            task_io.forward(self.sb, 'second', *args[:-1], {'changed': True})
+
+    def test_forward_refuses_to_consume_the_source_on_concurrent_destination_conflict(self):
+        task_io.send(self.sa, 'source-input', 'source', 'input', 'work', {})
+        self.start('one', task='source')
+        push = self.sa.push
+        def race(ref, candidate, expected):
+            task_io.send(self.sb, 'concurrent', 'viewer', 'out', 'work', {'different': True})
+            return push(ref, candidate, expected)
+        with patch.object(self.sa, 'push', side_effect=race), self.assertRaises(task_io.MessageConflict):
+            task_io.forward(self.sa, 'transfer', 'source', 'one', 'input', 'viewer', 'out', 'work', {'different': 1})
+        self.assertEqual(task_io.status(self.sb, 'source', 'input')['status'], 'pending')
+        self.assertIs(task_io.message(self.sb, 'viewer', 'out')[0]['payload']['different'], True)
+
+    def test_forward_cannot_create_a_delivery_for_an_already_completed_source(self):
+        task_io.send(self.sa, 'send', 'source', 'input', 'work', {})
+        self.start('one', task='source')
+        result = dict(status='succeeded', destination_task='viewer', message_id='out')
+        task_io.complete(self.sa, 'ack', 'source', 'one', 'input', result)
+        args = (self.sa, 'transfer', 'source', 'one', 'input', 'viewer', 'out', 'work', {})
+        with self.assertRaisesRegex(TaskError, 'already completed'):
+            task_io.forward(*args)
+        self.assertFalse(task_io.pending(self.sb, 'viewer')['messages'])
+        task_io.send(self.sa, 'existing', 'viewer', 'out', 'work', {})
+        self.assertEqual(task_io.forward(*args)['result'], result)
+
+    def test_separate_input_acknowledgement_stays_pending_until_accepted(self):
+        task_io.send(self.sa, 'send', 'source', 'input', 'work', {})
+        self.run_source('one', [])
+        args = (self.sa, 'ack', 'source', 'one', 'input', {'status': 'succeeded'})
+        with patch.object(self.sa, 'push', return_value=None), self.assertRaisesRegex(TaskError, 'readback failed'):
+            task_io.complete(*args)
+        self.assertEqual(task_io.status(self.sb, 'source', 'input')['status'], 'pending')
+        task_io.complete(*args)
+        self.finish('one')
+        self.assertEqual(task_io.status(self.sb, 'source', 'input')['status'], 'succeeded')
+
     def test_changed_and_per_run_delivery_exact_ids_and_atomic_finish(self):
         signals.subscribe(self.sa, 'sub-a', 'source', 'viewer', signal_id='data-a')
         signals.subscribe(self.sa, 'sub-b', 'source', 'observer', signal_id='data-b', on='run')
@@ -573,6 +673,46 @@ class MainInboxTest(RuntimeCase):
 
 
 class InboxMigrationTest(RuntimeCase):
+    def test_legacy_publication_without_subscribers_completes_on_push(self):
+        self.add('source', interface=interface())
+        signals.enable(self.sa, 'enable-signals')
+        self.start('old', task='source')
+        self.prepare('old', task='source')
+        signals.put(self.sa, 'source', 'old', signal())
+        pushed = False
+        push, snapshot = self.sa.push, self.sa.snapshot
+        def deliver(*args, **kwargs):
+            nonlocal pushed
+            value = push(*args, **kwargs)
+            if args[0] == self.sa.ref:
+                pushed = True
+            return value
+        def read():
+            if pushed:
+                raise TaskError('main read after successful push')
+            return snapshot()
+        for operation, outcome in [('save', None), ('end', 'succeeded')]:
+            pushed = False
+            with patch.object(self.sa, 'push', side_effect=deliver), patch.object(self.sa, 'snapshot', side_effect=read):
+                result = runtime.publish(self.sa, operation, 'source', 'old', outcome=outcome)
+            self.assertTrue(pushed)
+            self.assertFalse(result['notifications']['required'])
+        self.assertEqual(runtime.load_run(self.sb.snapshot(), 'source', 'old')[2]['status'], 'succeeded')
+
+    def test_replaying_legacy_finish_after_migration_does_not_emit_new_notifications(self):
+        self.add('source', interface=interface())
+        self.add('viewer', interface=interface())
+        signals.enable(self.sa, 'enable-signals')
+        self.start('old', task='source')
+        self.prepare('old', task='source')
+        signals.put(self.sa, 'source', 'old', signal())
+        runtime.publish(self.sa, 'finish-old', 'source', 'old', outcome='succeeded')
+        main_io.migrate(self.sa, 'migrate', drained=True)
+        signals.subscribe(self.sa, 'sub', 'source', 'viewer', signal_id='data-a', initial='current')
+        before = self.sb.fetch()
+        runtime.publish(self.sa, 'finish-old', 'source', 'old', outcome='succeeded')
+        self.assertEqual(self.sb.fetch(), before)
+
     def test_existing_messages_receipts_and_busy_fence(self):
         self.add()
         task_io.send(self.sa, 'request', 't', 'one', 'work', {})

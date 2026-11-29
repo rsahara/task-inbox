@@ -955,9 +955,15 @@ class TaskRuntimeTest(RuntimeCase):
         with self.assertRaisesRegex(TaskError, "same executor"):
             lifecycle.execute(self.sb, "t", "r", command)
         self.assertFalse(launched.exists())
-        claim = runtime.check(self.sb, "t", "r")["execution_claim"]
+        run = runtime.check(self.sb, "t", "r")
+        claim = run["execution_claim"]
         with self.assertRaisesRegex(TaskError, "same run and command"):
             lifecycle.execute(self.sa, "t", "r", command + ["different"])
+        task_io.IOStore(self.sa, "t", run).ensure()
+        with patch.object(task_io.IOStore, "push", return_value=None):
+            with self.assertRaisesRegex(TaskError, "readback failed"):
+                lifecycle.execute(self.sa, "t", "r", command)
+        self.assertFalse(launched.exists())
         heartbeat = runtime.heartbeat
 
         def lose_heartbeat_reply(*args, **kwargs):

@@ -40,6 +40,18 @@ class TaskIOTest(fixtures.RuntimeCase):
         self.assertIsNone(reader.remote_tip(run['heartbeat_ref']))
         self.assertEqual(reader.snapshot().json('.task-system/config.json')['authority_ref'], store.ref)
 
+    def test_forward_requires_main_inbox_before_writing_either_side(self):
+        self.setup_io()
+        self.add('target')
+        self.send()
+        self.start()
+        before = self.sa.fetch()
+        with self.assertRaisesRegex(TaskError, 'requires schema 11'):
+            task_io.forward(self.sa, 'transfer', 't', 'r', 'one', 'target', 'one', 'work', {})
+        self.assertEqual(self.sb.fetch(), before)
+        self.assertIsNone(self.sb.remote_tip('refs/heads/task-io/target/inbox'))
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'pending')
+
     def test_upgrade_keeps_existing_default_inbox_and_pending_messages(self):
         self.add(); sent = self.send(); run = self.start()
         self.assertEqual(self.sb.snapshot().json('.task-system/config.json')['io_ref_prefix'], 'task-io')

@@ -334,11 +334,19 @@ branch. Lost responses are reconciled against the same receipt/candidate;
 another operation is never silently substituted. If main has advanced from the
 candidate's base without its receipt or candidate in history, its old conditional
 push can no longer succeed: the same request is revalidated against current main.
-Prepared publication output remains fixed. When a successful push response
-lacks a visible receipt on readback, the transaction retries against the same
-journal within its normal retry limit. Each attempt checks the receipt before
-another push. If the limit is reached, the journal remains pending for a retry
-with the same operation ID. The branch must not be force-rewritten, and
+Prepared publication output remains fixed. A successful conditional push
+completes output and inbox publication immediately. Publish and finish return
+`authority_commit`, the commit sent for the operation. A replay of a saved receipt
+returns the commit that introduced it.
+Task registration, changes to admission policy, execution grants, separate input acknowledgements, and deletion of recovery
+evidence require an authoritative record before a caller can act on them.
+A caller can retry a stopped generic `execute` invocation on the owning checkout
+with the original execution ID. For a one-time inbox send, the
+sender can submit the original message and operation ID again. A consumer can
+only process inputs visible to its checkout. Retrying an operation checks the
+authority branch. If its receipt is missing,
+it retries the original request under the same conditional-write rules.
+The branch must not be force-rewritten, and
 operation receipts must not be pruned by normal
 clients. This is a cooperative-writer protocol, not an authorization boundary
 against a writer able to arbitrarily rewrite repository history.

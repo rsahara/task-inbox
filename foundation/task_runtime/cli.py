@@ -52,19 +52,22 @@ def parser():
     migrate = io.add_parser('migrate')
     migrate.add_argument('--confirm-writers-drained', action='store_true')
     migrate.add_argument('--subscriptions-file', help='Signal subscription specs to install atomically at cutover')
-    for name in ('send', 'pending', 'status', 'complete', 'wake', 'emit'):
+    for name in ('send', 'forward', 'pending', 'status', 'complete', 'wake', 'emit'):
         item = io.add_parser(name)
         item.add_argument('--task', required=True)
-        if name in ('send', 'status', 'complete'):
+        if name in ('send', 'forward', 'status', 'complete'):
             item.add_argument('--message-id', required=True)
-        if name in ('send', 'emit'):
+        if name == 'forward':
+            item.add_argument('--destination-task', required=True)
+            item.add_argument('--destination-message-id', required=True)
+        if name in ('send', 'forward', 'emit'):
             item.add_argument('--kind', required=True)
             item.add_argument('--payload-file', required=True)
         if name == 'complete':
             item.add_argument('--result-file', required=True)
         if name == 'emit':
             item.add_argument('--event-id', required=True)
-        if name in ('complete', 'wake', 'emit'):
+        if name in ('complete', 'forward', 'wake', 'emit'):
             item.add_argument('--run-id', required=name != 'wake')
         if name == 'wake':
             item.add_argument('--runner', required=True)
@@ -176,7 +179,7 @@ def dispatch(args):
                  or (args.command == 'io' and args.action == 'wake')
                  or (args.command == 'execute' and not args.check))
     io_snapshot = None
-    if generated and args.command == 'io' and args.action in ('send', 'complete', 'emit', 'wake'):
+    if generated and args.command == 'io' and args.action in ('send', 'forward', 'complete', 'emit', 'wake'):
         io_snapshot = store.snapshot()
         operation = store.new_id(io_snapshot.commit)
     if not admission:
@@ -209,7 +212,7 @@ def dispatch_operation(args, store, operation, io_snapshot):
                                  on_new_operation=report_operation)
     # Always expose a generated request identity before a remote mutation, so
     # an interrupted CLI can be retried without guessing another request ID.
-    mutation = args.command in ("init", "execute") or args.action in ("add", "edit", "start", "publish", "finish", "recover", "cleanup", "activate", "recovery-policy", "renew", "checkpoint", "deliver-checkpoint", "heartbeat", "completion", 'send', 'complete', 'wake', 'emit', 'enable', 'subscribe', 'put', 'sync', 'migrate')
+    mutation = args.command in ("init", "execute") or args.action in ("add", "edit", "start", "publish", "finish", "recover", "cleanup", "activate", "recovery-policy", "renew", "checkpoint", "deliver-checkpoint", "heartbeat", "completion", 'send', 'forward', 'complete', 'wake', 'emit', 'enable', 'subscribe', 'put', 'sync', 'migrate')
     if mutation:
         if operation is None:
             local_only = ((args.command == 'signal' and args.action in ('put', 'sync'))
@@ -241,6 +244,10 @@ def dispatch_operation(args, store, operation, io_snapshot):
         if args.action == 'send':
             return task_io.send(store, operation, args.task, args.message_id, args.kind,
                                 json.loads(Path(args.payload_file).read_text()), authority=io_snapshot)
+        if args.action == 'forward':
+            return task_io.forward(store, operation, args.task, args.run_id, args.message_id,
+                                   args.destination_task, args.destination_message_id, args.kind,
+                                   json.loads(Path(args.payload_file).read_text()), authority=io_snapshot)
         if args.action == 'pending':
             return task_io.pending(store, args.task)
         if args.action == 'status':

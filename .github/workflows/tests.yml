@@ -16,7 +16,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python }}, shard ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

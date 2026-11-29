@@ -70,7 +70,9 @@ artifacts and result records remain on main. See the
 
 ## Inbox and serialized execution
 
-The forwarding fixture pauses after acknowledging its first item. The producer
+The forwarding scenario uses schema 11 with Git-only recovery. Each handoff
+writes the destination message and acknowledges its source in one main update.
+The fixture pauses after forwarding its first item. The producer
 then appends two more messages from the other checkout while task-a's slot is
 still occupied. The consumer refetches after each acknowledgement, so the test
 checks additions during execution rather than only a fixed initial batch. A

@@ -8,7 +8,7 @@ from unittest.mock import patch
 from task_runtime_test import RuntimeCase
 from task_runtime import layout, maintenance, runtime
 from task_runtime.store import (CONTROL, GitFailure, Snapshot, Store, TaskError,
-                                atomic_json, digest, encode, identity, local_lock,
+                                atomic_json, digest, encode, git, identity, local_lock,
                                 refs_overlap, safe_path)
 
 
@@ -162,7 +162,11 @@ class StoreTest(RuntimeCase):
         self.assertEqual(self.git(self.a, 'for-each-ref', '--format=%(refname)', 'refs/task-runtime-pending/'), '')
         self.assertEqual(self.add()['id'], 't')
 
-    def test_missing_readback_retries_the_same_candidate_when_parent_is_unchanged(self):
+    def send_output(self):
+        return self.sa.transact('send-output', {'kind': 'save-report'},
+            lambda snapshot: ({'reports/daily.txt': b'saved report'}, {'id': 'daily'}), accept_push=True)
+
+    def test_later_invocation_retries_the_same_candidate_when_successful_push_is_missing(self):
         push = self.sa.push
         attempts = []
 
@@ -173,7 +177,10 @@ class StoreTest(RuntimeCase):
             return push(ref, candidate, expected)
 
         with patch.object(self.sa, 'push', side_effect=acknowledge_without_pushing_once):
-            self.assertEqual(self.add()['id'], 't')
+            self.assertEqual(self.send_output()['id'], 'daily')
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(self.sb.fetch(), attempts[0][2])
+            self.assertEqual(self.send_output()['id'], 'daily')
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[0], attempts[1])
         self.assertEqual(self.sb.fetch(), attempts[0][1])
@@ -196,6 +203,12 @@ class StoreTest(RuntimeCase):
         self.assertEqual(attempts[0], attempts[1])
         self.assertEqual(self.sb.fetch(), attempts[0][1])
 
+    def test_grant_requires_a_durable_receipt_before_returning_to_its_caller(self):
+        with patch.object(self.sa, 'push', return_value=''), patch('task_runtime.store.time.sleep'):
+            with self.assertRaisesRegex(TaskError, 'readback failed'):
+                self.sa.transact('grant', {'kind': 'grant'}, lambda snap: ({}, {'granted': True}))
+        self.assertIsNone(self.sb.snapshot().metadata(CONTROL + '/operations/grant.json'))
+
     def test_exhausted_ambiguous_push_keeps_original_request_pending(self):
         error = GitFailure('fixture lost response', {'definite_rejection': False})
         with patch.object(self.sa, 'push', side_effect=error) as sent, patch('task_runtime.store.time.sleep'):
@@ -206,42 +219,38 @@ class StoreTest(RuntimeCase):
         saved = json.loads((self.sa.local / 'operations/original.json').read_text())
         self.assertEqual({call.args[1] for call in sent.call_args_list}, {saved['pending']['candidate']})
 
-    def test_missing_readback_rechecks_receipt_before_repeating_accepted_push(self):
-        parent = self.sa.fetch()
+    def test_successful_push_returns_without_fetching_again(self):
         push, fetch = self.sa.push, self.sa.fetch
-        stale = False
+        sent = False
 
-        def push_and_delay_visibility(*args):
-            nonlocal stale
+        def track_push(*args):
+            nonlocal sent
             result = push(*args)
-            stale = True
+            sent = True
             return result
 
-        def fetch_with_stale_readback(*args, **kwargs):
-            nonlocal stale
-            if stale:
-                stale = False
-                return parent
+        def fetch_before_push(*args, **kwargs):
+            self.assertFalse(sent, 'successful push fetched the remote again')
             return fetch(*args, **kwargs)
 
-        with patch.object(self.sa, 'push', side_effect=push_and_delay_visibility) as sent, \
-                patch.object(self.sa, 'fetch', side_effect=fetch_with_stale_readback):
-            self.assertEqual(self.add()['id'], 't')
-        self.assertEqual(sent.call_count, 1)
-        self.assertEqual(self.sb.fetch(), sent.call_args.args[1])
+        with patch.object(self.sa, 'push', side_effect=track_push) as pushed, \
+                patch.object(self.sa, 'fetch', side_effect=fetch_before_push):
+            self.assertEqual(self.send_output()['id'], 'daily')
+        self.assertEqual(pushed.call_count, 1)
+        self.assertEqual(self.sb.fetch(), pushed.call_args.args[1])
 
-    def test_readback_failure_retains_original_candidate_for_retry(self):
+    def test_later_invocation_can_rebuild_a_missing_candidate_after_git_gc(self):
         before = self.sa.fetch()
-        with patch.object(self.sa, 'push', return_value='') as sent, patch('task_runtime.store.time.sleep'):
-            with self.assertRaisesRegex(TaskError, 'readback failed'):
-                self.add()
+        with patch.object(self.sa, 'push', return_value='') as sent:
+            self.assertEqual(self.send_output()['id'], 'daily')
         self.assertEqual(self.sb.fetch(), before)
-        journal = json.loads((self.sa.local / 'operations/add-t.json').read_text())
+        journal = json.loads((self.sa.local / 'operations/send-output.json').read_text())
         candidate = journal['pending']['candidate']
-        self.assertEqual(sent.call_count, 8)
-        self.assertEqual({call.args[1] for call in sent.call_args_list}, {candidate})
-        self.assertEqual(self.add()['id'], 't')
-        self.assertEqual(self.sb.fetch(), candidate)
+        self.assertEqual(sent.call_count, 1)
+        self.git(self.a, 'prune', '--expire=now')
+        self.assertEqual(git(self.a, 'cat-file', '--batch-check', input=candidate + '\n'), candidate + ' missing')
+        self.assertEqual(self.send_output()['id'], 'daily')
+        self.assertEqual(self.sb.snapshot().metadata(CONTROL + '/operations/send-output.json')['result']['id'], 'daily')
 
 
 class IndexedSnapshotTest(RuntimeCase):

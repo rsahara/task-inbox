@@ -49,6 +49,37 @@ class ExecutionTest(fixtures.RuntimeCase):
         path.chmod(0o700)
         return str(path)
 
+    def test_pause_requires_durable_admission_control(self):
+        self.setup_tasks()
+        self.send()
+        with patch.object(self.sa, 'push', return_value=None), patch('time.sleep'), self.assertRaisesRegex(TaskError, 'readback failed'):
+            runtime.edit_task(self.sa, 'pause', 't', 1, status='paused')
+        self.assertEqual(runtime.load_task(self.sb.snapshot(), 't')[0]['status'], 'open')
+        runtime.edit_task(self.sa, 'pause', 't', 1, status='paused')
+        self.assertEqual(execution.plan(self.sb, ['t'])['decisions'][0]['reason'], 'paused')
+
+    def test_unaccepted_finish_retries_with_the_original_execution_id(self):
+        from task_runtime import main_io
+
+        self.setup_tasks()
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        push = self.sa.push
+        def miss_finish(ref, candidate, expected, **kwargs):
+            if ref == self.sa.ref and candidate:
+                subject = self.git(self.a, 'show', '-s', '--format=%s', candidate)
+                if subject.startswith('Task operation run-finish '):
+                    return
+            return push(ref, candidate, expected, **kwargs)
+        with patch.object(lifecycle, 'execute', wraps=lifecycle.execute) as launch:
+            with patch.object(self.sa, 'push', side_effect=miss_finish), self.assertRaisesRegex(TaskError, 'retain the execution ID'):
+                self.execute('original')
+            run, = runtime.list_runs(self.sb.snapshot(), 't')
+            self.assertEqual(run['status'], 'running')
+            self.assertEqual(self.execute('other')['steps'], [])
+            self.assertEqual(self.execute('original')['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
+            launch.assert_called_once()
+
     def test_interface_edit_is_revisioned_and_old_tasks_are_manual(self):
         self.add()
         self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'manual_only')

@@ -140,7 +140,9 @@ Those exact files are preserved and excluded from publication; changing them
 requires reconciliation. Newly changed files must stay within the admitted task's
 data/artifact boundary. Executor-owned directories are never automatically removed.
 Owned temporary worktrees are removed only after exact output and termination
-checks; unknown files or commits retain the workspace.
+checks; unknown files or commits retain the workspace. If an older finish wins
+after another local publication was prepared, that other snapshot stays pinned
+locally for reconciliation while the finished run's bookkeeping is collected.
 Before collection, explicit worker commits are preserved locally under
 `refs/tags/task-work-history/<task-id>/<run-id>`. Histories that do not touch
 protected pre-existing files are also retained under that ref remotely; mixed

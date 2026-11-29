@@ -125,8 +125,10 @@ protocol is `task-inbox-execution/v1`. Context contains `repository`, `remote`,
 `branch`, `workspace`, `task_path`, the admitted `run`, the selection `input_plan`,
 and `result_path`. The executor supplies the script/agent and tools, reads the
 task instructions at the admitted definition, and performs its business work.
-It may publish intermediate outputs and acknowledge captured messages **after**
-durable save and readback. It leaves terminal `run finish` to this entrypoint.
+It may publish intermediate outputs. With schema 11, prefer to accept captured
+messages together with their outputs at finish. When using an older schema or accepting an input separately,
+check that its required output is present in the authoritative snapshot used for
+that decision. The entrypoint owns terminal `run finish`.
 Adapters using an existing task driver must configure it to return its verified
 result before terminal finish. Do not give a worker authority to chain tasks.
 
@@ -188,7 +190,9 @@ invocations with their current writer, then switch all writers together.
 A previously finished step is read back, its signal delivery and normal cleanup
 are reconciled, and it is never relaunched. A surviving local
 `exited` execution marker and bound result can finish a save interrupted after
-worker exit. A running/ambiguous launch, a nonzero exit or loss of local execution
+worker exit. Retry with the original execution ID on its owning checkout. A new
+ID starts a separate selection under the task's normal capacity rules. A
+running/ambiguous launch, a nonzero exit or loss of local execution
 evidence preserves ownership and returns `needs_attention`; a second clone must
 not infer that the old executor stopped. Use existing `run observe`, reports,
 confirmed-stop recovery and business receipt reconciliation. A failure saving
@@ -280,7 +284,9 @@ An executor using `execute` can assemble this **worker prompt** from its context
 Process only the already-admitted task/run/generation in the supplied context.
 Read task.md and its linked business instructions in context.workspace at
 context.task_path. Use the declared inputs and preserve original operation IDs.
-Save and read back outputs before acknowledging captured requests. Return the
+With schema 11, save output and its input result together at finish. On older
+schemas, or for an earlier acknowledgement, confirm the required output on main
+and acknowledge that input separately. Return the
 verified result and required completion evidence to the executor. Do not admit
 another run, finish the caller-owned lifecycle, or start a downstream task.
 ```

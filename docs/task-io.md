@@ -68,8 +68,8 @@ python3 /path/to/task-inbox/bin/task-inbox --operation-id wake-request-123 io wa
 ```
 
 The payload must be a JSON object of at most 256 KiB. Store larger artifacts in
-Git and reference their commit/path/hash. Reusing a message ID with different
-content is rejected. Keep a stable operation ID for each mutation and reuse it
+Git and reference their commit/path/hash. Reusing a message ID requires the same
+canonical JSON content, including the types of the payload values. Keep a stable operation ID for each mutation and reuse it
 when retrying an unknown outcome. Confirm delivery before starting a consumer.
 
 `wake` acquires a normal run slot. On `action=start`, the caller begins with
@@ -142,6 +142,20 @@ python3 /path/to/task-inbox/bin/task-inbox --operation-id complete-request-123 \
 python3 /path/to/task-inbox/bin/task-inbox io status \
   --task example --message-id request-123
 ```
+
+Use `io forward` when delivery completes a particular input. Supply the source
+`--task`, `--run-id` and `--message-id`, plus `--destination-task`,
+`--destination-message-id`, `--kind` and `--payload-file`. Schema 11
+appends the destination message and records the source result in one main
+commit. A successful push returns immediately. If the update is absent, the
+original input remains pending. Retry the same operation and payload within
+the run. An already completed source can only replay a delivery that is present
+with matching content. A replacement run uses its own operation ID and the same
+destination message ID. Forwarding requires schema 11 so that the destination
+and receipt share the same authority update. A legacy installation receives an
+error before either side is written. Use the documented main-inbox migration
+to enable atomic forwarding.
+Ordinary sends use the successful push response in either format.
 
 Under schema 11, `io complete` writes the accepted receipt in one authority
 transaction, independently of terminal finish. It does not snapshot dirty

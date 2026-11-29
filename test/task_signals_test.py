@@ -45,11 +45,139 @@ class SignalTest(RuntimeCase):
         self.assertFalse(task_io.pending(self.sb, 'assessor')['messages'])
         self.assertEqual(signals.sync(self.sb)['delivered'], 0)
 
+    def test_missing_legacy_delivery_snapshot_defers_the_notice_after_publication(self):
+        from task_runtime.store import GitFailure
+        self.prepared()
+        signals.put(self.sa, 'source', 'run', value())
+        push, snapshot = self.sa.push, self.sa.snapshot
+        published = False
+        def write(*args, **kwargs):
+            nonlocal published
+            result = push(*args, **kwargs)
+            if args[0] == self.sa.ref:
+                published = True
+            return result
+        def read():
+            if published:
+                raise GitFailure('unavailable', {'definite_rejection': False})
+            return snapshot()
+        with patch.object(self.sa, 'push', side_effect=write), patch.object(self.sa, 'snapshot', side_effect=read):
+            saved = runtime.publish(self.sa, 'save', 'source', 'run')
+        self.assertTrue(saved['notifications']['pending'])
+        self.assertTrue(saved['notifications']['needs_attention'])
+        self.assertEqual(saved['authority_commit'], self.sb.fetch())
+        self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
+        self.assertEqual(signals.sync(self.sb)['delivered'], 2)
+
+    def test_old_main_defers_legacy_notices_until_the_next_publication(self):
+        self.prepared()
+        signals.put(self.sa, 'source', 'run', value())
+        push = self.sa.push
+        def delay_main(ref, *args, **options):
+            if ref != self.sa.ref:
+                return push(ref, *args, **options)
+        with patch.object(self.sa, 'push', side_effect=delay_main):
+            saved = runtime.publish(self.sa, 'save', 'source', 'run')
+        self.assertTrue(saved['committed'])
+        self.assertTrue(saved['notifications']['pending'])
+        self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
+        replay = runtime.publish(self.sa, 'save', 'source', 'run')
+        self.assertEqual(replay['authority_commit'], saved['authority_commit'])
+        self.assertEqual(replay['notifications']['delivered'], 2)
+
+    def test_legacy_notices_reuse_the_confirmed_main_for_each_subscriber(self):
+        self.prepared()
+        signals.put(self.sa, 'source', 'run', value())
+        push, snapshot = self.sa.push, self.sa.snapshot
+        published = False
+        reads = 0
+        def write(*args, **kwargs):
+            nonlocal published
+            result = push(*args, **kwargs)
+            if args[0] == self.sa.ref:
+                published = True
+            return result
+        def read():
+            nonlocal reads
+            if published:
+                reads += 1
+            return snapshot()
+        with patch.object(self.sa, 'push', side_effect=write), patch.object(self.sa, 'snapshot', side_effect=read):
+            saved = runtime.publish(self.sa, 'save', 'source', 'run')
+        self.assertEqual(saved['notifications']['delivered'], 2)
+        self.assertEqual(reads, 1)
+
+    def test_publication_replay_delivers_a_late_first_subscription_from_its_current_snapshot(self):
+        self.add('late-source')
+        self.start('run', task='late-source')
+        self.prepare('run', task='late-source')
+        signals.put(self.sa, 'late-source', 'run', value(task_id='late-source'))
+        from task_runtime.store import CONTROL, git
+        operation = self.sa.new_id()
+        receipt = ':(literal)' + CONTROL + '/operations/' + operation + '.json'
+        with patch('task_runtime.store.git', wraps=git) as calls:
+            first = runtime.publish(self.sa, operation, 'late-source', 'run')
+        self.assertFalse(first['notifications']['required'])
+        self.assertFalse(any('--full-history' in call.args and receipt in call.args for call in calls.call_args_list))
+        signals.subscribe(self.sb, 'late-route', 'late-source', 'viewer')
+        with patch.object(self.sa, 'snapshot', wraps=self.sa.snapshot) as reads:
+            replay = runtime.publish(self.sa, operation, 'late-source', 'run')
+        self.assertEqual(reads.call_count, 1)
+        self.assertEqual(replay['authority_commit'], first['authority_commit'])
+        self.assertEqual(replay['notifications']['delivered'], 1)
+        message, = task_io.pending(self.sb, 'viewer')['messages']
+        self.assertEqual(message['payload']['task_id'], 'late-source')
+
+    def test_replay_delivers_from_the_snapshot_that_first_observes_its_receipt(self):
+        self.add('late-source')
+        self.start('run', task='late-source')
+        self.prepare('run', task='late-source')
+        signals.put(self.sa, 'late-source', 'run', value(task_id='late-source'))
+        send = self.sa.push
+        delayed = []
+        def delay_main(ref, candidate, expected, **options):
+            if ref == self.sa.ref:
+                delayed.append((ref, candidate, expected))
+                return
+            return send(ref, candidate, expected, **options)
+        with patch.object(self.sa, 'push', side_effect=delay_main):
+            first = runtime.publish(self.sa, 'save', 'late-source', 'run')
+        self.assertEqual(len(delayed), 1)
+        transact = self.sa.transact
+        def accept_before_receipt_lookup(*args, **options):
+            send(*delayed.pop())
+            signals.subscribe(self.sb, 'subscribe-late', 'late-source', 'viewer')
+            return transact(*args, **options)
+        with patch.object(self.sa, 'transact', side_effect=accept_before_receipt_lookup), patch.object(
+                self.sa, 'snapshot', wraps=self.sa.snapshot) as reads:
+            replay = runtime.publish(self.sa, 'save', 'late-source', 'run')
+        self.assertEqual(reads.call_count, 1)
+        self.assertEqual(replay['authority_commit'], first['authority_commit'])
+        self.assertEqual(replay['notifications']['delivered'], 1)
+        message, = task_io.pending(self.sb, 'viewer')['messages']
+        self.assertEqual(message['payload']['task_id'], 'late-source')
+
+    def test_legacy_inbox_read_failure_after_one_delivery_can_resume(self):
+        from task_runtime.store import GitFailure
+        self.prepared()
+        original = task_io.IOStore.optional
+        def read(stream, *args, **kwargs):
+            if stream.manifest['task_id'] == 'viewer':
+                raise GitFailure('inbox read unavailable', {'definite_rejection': False})
+            return original(stream, *args, **kwargs)
+        with patch.object(task_io.IOStore, 'optional', new=read):
+            saved = self.publish()
+        self.assertTrue(saved['notifications']['pending'])
+        self.assertIsNone(saved['notifications']['delivered'])
+        self.assertEqual(len(task_io.pending(self.sb, 'assessor')['messages']), 1)
+        self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
+        self.assertEqual(signals.sync(self.sb)['delivered'], 1)
+
     def test_partial_delivery_and_lost_response_recover_elsewhere(self):
         self.prepared()
         original = task_io.send
-        def interrupted(store, op, task, *args):
-            result = original(store, op, task, *args)
+        def interrupted(store, op, task, *args, **kwargs):
+            result = original(store, op, task, *args, **kwargs)
             if task == 'assessor':
                 raise TaskError('lost response')
             return result

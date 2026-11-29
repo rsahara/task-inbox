@@ -179,6 +179,15 @@ class Snapshot:
     def metadata(self, path, default=None):
         return self.metadata_snapshot(path).json(path, default)
 
+    def introduced_at(self, path):
+        """Find the original publication even after its receipt was retired."""
+        self.store.require_history()
+        commit = git(self.store.repo, "log", "--full-history", "--no-merges", "-1", "--diff-filter=A",
+                     "--format=%H", self.commit, "--", ":(literal)" + safe_path(path))
+        if not commit:
+            raise TaskError("Cannot locate the original operation receipt")
+        return commit
+
     def content_hash(self, prefix):
         return digest({p: v for p, v in self.entries.items() if p.startswith(prefix)})
 
@@ -356,7 +365,18 @@ class Store:
         return git(self.repo, "commit-tree", tree, *parents, input=message + "\n")
 
     def contains(self, head, commit):
-        return bool(head and git(self.repo, "merge-base", "--is-ancestor", commit, head, predicate=True))
+        if not head:
+            return False
+        try:
+            return git(self.repo, "merge-base", "--is-ancestor", commit, head, predicate=True)
+        except GitFailure as error:
+            # A successful push can leave only a local candidate, later pruned.
+            # Distinguish that case from a missing authority or a Git failure.
+            if error.diagnostic.get("exit_code") == 128 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+                types = git(self.repo, "cat-file", "--batch-check=%(objecttype)", input=f"{head}\n{commit}\n")
+                if types.splitlines() == ["commit", commit + " missing"]:
+                    return False
+            raise
 
     def push(self, ref, candidate, expected, *, guard=None):
         self.require_transport()
@@ -368,7 +388,8 @@ class Store:
             return self.transport.push(ref, candidate, expected, guard=guard)
         return self.transport.push(ref, candidate, expected)
 
-    def transact(self, operation_id, request, apply, *, initialize=False, attempt_ref=None, retry_unconfirmed=False):
+    def transact(self, operation_id, request, apply, *, initialize=False, attempt_ref=None, retry_unconfirmed=False,
+                 accept_push=False, include_commit=False, with_snapshot=False):
         from . import leases
         from .transport import TransportError
         identity(operation_id, "operation ID")
@@ -377,14 +398,17 @@ class Store:
         journal = self.local / "operations" / (operation_id + ".json")
         retention_ref = "refs/task-runtime-pending/" + self.local.name + "/" + operation_id
         fingerprint = digest(request)
-        def confirmed_result(state, receipt):
+        def confirmed_result(state, receipt, commit, observed, *, receipt_observed=True):
             state.update(done=True, receipt=receipt)
             atomic_json(journal, state)
             git(self.repo, "update-ref", "-d", retention_ref)
             self.issued_ids.pop(operation_id, None)
             self.issued_receipts.pop(receipt_path, None)
             self.issued_receipts.pop(reservation_path, None)
-            return dict(receipt["result"], operation_id=operation_id, committed=True)
+            result = dict(receipt["result"], operation_id=operation_id, committed=True)
+            if include_commit:
+                result["authority_commit"] = commit
+            return (result, observed, receipt_observed) if with_snapshot else result
 
         with self.lock(journal.with_suffix(".lock")):
             state = json.loads(journal.read_text()) if journal.exists() else {"request_hash": fingerprint}
@@ -399,7 +423,7 @@ class Store:
                 if receipt:
                     if receipt["request_hash"] != fingerprint:
                         raise TaskError("Operation ID was already used for another request")
-                    return confirmed_result(state, receipt)
+                    return confirmed_result(state, receipt, snapshot.introduced_at(receipt_path) if include_commit else tip, snapshot)
                 # Multi-ref operations reserve their public identity before
                 # writing a candidate elsewhere. Every authority mutation must
                 # honor that binding, including after receipt retirement/GC.
@@ -410,6 +434,13 @@ class Store:
                         raise TaskError('Operation ID was already used for another request')
                 self.require_transport()
                 pending = state.get("pending")
+                if pending and state.get("done"):
+                    # A successful reply with no remote receipt can be retried
+                    # even after local Git has collected the unpinned candidate.
+                    kind = git(self.repo, "cat-file", "--batch-check=%(objecttype)", input=pending["candidate"] + "\n")
+                    if kind != "commit":
+                        state.pop("pending")
+                        pending = None
                 if attempt_ref:
                     # A create-only remote ref binds the original renewal
                     # across lost workspaces. It grants no execution authority.
@@ -438,6 +469,9 @@ class Store:
                     pending = None
                 if pending:
                     candidate = pending["candidate"]
+                    receipt = Snapshot(self, candidate).json(receipt_path)
+                    if not receipt or receipt.get("request_hash") != fingerprint:
+                        raise TaskError("Pending candidate differs from the original request")
                     guard = pending.get("guard")
                     git(self.repo, "update-ref", retention_ref, candidate)
                 else:
@@ -494,7 +528,7 @@ class Store:
                     remote = Snapshot(self, self.fetch())
                     found = remote.metadata(receipt_path)
                     if found and found["request_hash"] == fingerprint and self.contains(remote.commit, candidate):
-                        return confirmed_result(state, found)
+                        return confirmed_result(state, found, candidate, remote)
                     if (attempt_ref and remote.commit != tip and self.contains(remote.commit, tip) and
                             not self.contains(remote.commit, candidate)):
                         raise SupersededRenewal("Frozen renewal was superseded; check ownership before using a new operation ID") from None
@@ -505,15 +539,19 @@ class Store:
                         time.sleep(min(0.02 * (attempt + 1), 0.15))
                         continue
                     raise TaskError("Push outcome is unknown; retry operation " + operation_id) from None
+                if accept_push:
+                    # Return the same JSON types as a later receipt replay.
+                    return confirmed_result(state, json.loads(encode(receipt)), candidate, snapshot, receipt_observed=False)
+                # Some callers use this result as a grant to launch a process,
+                # perform an external action, or delete the only recovery ref.
+                # Establish their durable receipt before handing out that right.
                 confirmed = Snapshot(self, self.fetch())
                 found = confirmed.metadata(receipt_path)
                 if (not found and attempt < 7 and (tip is None or self.contains(confirmed.commit, tip))
                         and not self.contains(confirmed.commit, candidate)):
-                    # The acknowledgement did not establish publication. Keep
-                    # the journal and re-enter the same receipt and CAS checks.
                     time.sleep(min(0.02 * (attempt + 1), 0.15))
                     continue
                 if not found or found["request_hash"] != fingerprint or not self.contains(confirmed.commit, candidate):
                     raise TaskError("Publication readback failed; retain operation " + operation_id)
-                return confirmed_result(state, found)
+                return confirmed_result(state, found, candidate, confirmed)
             raise TaskError("Concurrent updates exceeded retry limit; retry operation " + operation_id)

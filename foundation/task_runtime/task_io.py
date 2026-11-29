@@ -1,5 +1,6 @@
 """Durable task inboxes and run streams; execution authority stays on main."""
 import copy
+import json
 import re
 import uuid
 
@@ -166,29 +167,33 @@ def bounded(value):
     return copy.deepcopy(value)
 
 
+def envelope(message_id, kind, payload):
+    return dict(schema_version=1, id=identity(message_id, 'message ID'),
+                kind=identity(kind, 'message kind'), payload=bounded(payload))
+
+
 def send(store, operation_id, task_id, message_id, kind, payload, *, authority=None):
     authority = authority or store.snapshot()
     runtime.load_task(authority, task_id)  # A paused task can still receive requests.
-    identity(message_id, 'message ID'); identity(kind, 'message kind')
-    message = dict(schema_version=1, id=message_id, kind=kind, payload=bounded(payload))
+    message = envelope(message_id, kind, payload)
     from . import main_io
     if main_io.enabled(authority):
         result = store.transact(operation_id, dict(kind='io-send', task_id=task_id, message=message),
-            lambda snapshot: (main_io.append(snapshot, task_id, message), message))
+            lambda snapshot: (main_io.append(snapshot, task_id, message), message), accept_push=True, include_commit=True)
+        commit = result.pop('authority_commit')
         return dict(result, message_id=message_id, task_id=task_id, ref=store.ref,
-                    commit=store.snapshot().commit, message_sha256=digest(message), accepted=True,
+                    commit=commit, message_sha256=digest(message), accepted=True,
                     delivery_status='pending')
-    stream = IOStore(store, task_id)
+    stream = IOStore(store, task_id, config=authority.json(CONTROL + '/config.json'))
     stream.ensure()
     path = 'messages/' + message_id + '.json'
     def apply(snapshot):
         prior = snapshot.json(path)
-        if prior and prior != message:
+        if prior is not None and encode(prior) != encode(message):
             raise MessageConflict('Message ID already used with different content')
         return ({path: encode(message)} if not prior else {}), message
-    stream.transact(operation_id, dict(kind='io-send', message=message), apply)
-    snapshot = stream.snapshot()
-    return dict(message_id=message_id, task_id=task_id, ref=stream.ref, commit=snapshot.commit,
+    result = stream.transact(operation_id, dict(kind='io-send', message=message), apply, accept_push=True, include_commit=True)
+    return dict(message_id=message_id, task_id=task_id, ref=stream.ref, commit=result['authority_commit'],
                 message_sha256=digest(message), accepted=True, delivery_status='pending')
 
 
@@ -201,7 +206,7 @@ def message(store, task_id, message_id, *, authority=None):
         if value is None:
             raise TaskError('Task I/O message not found')
         return value, dict(ref=store.ref, commit=authority.commit, message_sha256=digest(value))
-    stream = IOStore(store, task_id)
+    stream = IOStore(store, task_id, config=authority.json(CONTROL + '/config.json'))
     snapshot = stream.optional()
     value = snapshot.json('messages/' + message_id + '.json')
     if not value or value.get('id') != message_id:
@@ -231,7 +236,7 @@ def pending(store, task_id, *, authority=None):
         cutoffs = signals.pending_cutoffs(authority, task_id)
     else:
         runtime.load_task(authority, task_id)
-        stream = IOStore(store, task_id)
+        stream = IOStore(store, task_id, config=authority.json(CONTROL + '/config.json'))
         snapshot, ref = stream.optional(), stream.ref
         prefix_path, cutoffs = 'messages/', {}
     receipts = runtime.root(task_id, authority) + '/io/receipts/'
@@ -310,6 +315,37 @@ def _receipt(store, task_id, run_id, message_id, run):
                    result_path=path, result_sha256=digest(record))
 
 
+def _main_receipt(snapshot, task_id, run_id, message_id, value):
+    from . import main_io
+    run = runtime.load_run(snapshot, task_id, run_id, live=True)[2]
+    changes = main_io.complete_changes(snapshot, task_id, run, {message_id: value})
+    path = receipt_path(task_id, message_id, snapshot)
+    return changes, json.loads(changes[path]) if path in changes else snapshot.json(path)
+
+
+def forward(store, operation_id, task_id, run_id, message_id, destination_task,
+            destination_message_id, kind, payload, *, authority=None):
+    """Deliver an immutable message and complete the input that requested it."""
+    from . import main_io
+    identity(operation_id, 'operation ID')
+    if (task_id, message_id) == (destination_task, destination_message_id):
+        raise TaskError('Forwarding requires a different destination message')
+    outgoing = envelope(destination_message_id, kind, payload)
+    result = dict(status='succeeded', destination_task=destination_task, message_id=destination_message_id)
+    request = dict(kind='run-io-forward', task_id=task_id, run_id=run_id, message_id=message_id,
+                   destination_task=destination_task, message=outgoing)
+    if not main_io.enabled(authority or store.snapshot()):
+        raise TaskError('Atomic forwarding requires schema 11 main inbox storage')
+    def accept(snapshot):
+        changes, receipt = _main_receipt(snapshot, task_id, run_id, message_id, result)
+        delivery = main_io.append(snapshot, destination_task, outgoing)
+        if delivery and not changes:
+            raise TaskError('Cannot forward an already completed input to a missing destination')
+        changes.update(delivery)
+        return changes, receipt
+    return store.transact(operation_id, request, accept, accept_push=True)
+
+
 def complete(store, operation_id, task_id, run_id, message_id, value, *, authority=None):
     """Save a candidate and accept it with one caller-owned retry identity."""
     identity(operation_id, 'operation ID')
@@ -318,11 +354,7 @@ def complete(store, operation_id, task_id, run_id, message_id, value, *, authori
         request = dict(kind='run-io-complete', task_id=task_id, run_id=run_id,
                        message_id=message_id, result=value)
         def accept(snapshot):
-            run = runtime.load_run(snapshot, task_id, run_id, live=True)[2]
-            changes = main_io.complete_changes(snapshot, task_id, run, {message_id: value})
-            path = receipt_path(task_id, message_id, snapshot)
-            import json
-            return changes, json.loads(changes[path]) if path in changes else snapshot.json(path)
+            return _main_receipt(snapshot, task_id, run_id, message_id, value)
         return store.transact(operation_id, request, accept)
     try:
         return _complete(store, operation_id, task_id, run_id, message_id, value)

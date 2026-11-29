@@ -52,6 +52,16 @@ notifies late subscribers of current records, including ended records.
 `signal sync` reads current signals from main and compares their deterministic
 message IDs (source task, signal ID, revision) with existing messages in each
 subscriber inbox. It sends only missing messages, reusing inbox CAS/idempotency.
+With schema 10, publication skips the post-push authority read when the saved
+commit has no subscribed output to deliver. Replaying a saved publication uses
+the main snapshot that supplied its receipt, including subscribers added since
+the original push. All legacy subscribers share that main snapshot. If main does
+not yet include the returned commit, or a read of main or a subscriber inbox
+fails, publication returns its successful commit with `notifications.pending`
+and `notifications.needs_attention`. The delivered count is unknown when a partial
+delivery may have occurred. Retry the same publication ID if its commit is
+still missing from main. Once the source is present, signal sync delivers the
+missing messages.
 There is no delivery ledger, outbox, publication intent, or per-subscriber cursor.
 Completed inbox messages still suppress duplicate delivery; retain inbox messages
 under the existing inbox retention contract. Conflicting IDs are reported while

@@ -27,7 +27,7 @@ def append(snapshot, task_id, message, changes=None):
         old = json.loads(raw) if isinstance(raw, bytes) else None
     else:
         old = snapshot.json(path)
-    if old is not None and old != message:
+    if old is not None and encode(old) != encode(message):
         raise MessageConflict('Message ID already used with different content')
     return {} if old is not None else {path: encode(message)}
 
@@ -179,19 +179,25 @@ def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=Tr
             entry = ('100755', *entry[1:])
         if baseline.entries.get(path) != entry:
             changes[path] = entry
-    commit = store.commit(baseline.commit, changes, 'Snapshot explicitly submitted task output ' + run_id)
-    # Keep an ambiguous publication's objects alive without exposing work refs.
     ref = 'refs/task-runtime-snapshots/' + store.local.name + '/' + identity(task_id) + '/' + identity(run_id)
+    # The tree is relative to the accepted baseline. Keep earlier attempts
+    # reachable too, so an unaccepted push can still replay after local GC.
+    previous = git(store.repo, 'for-each-ref', '--format=%(objectname)', ref)
+    parents = ['-p', baseline.commit]
+    if previous and previous != baseline.commit:
+        parents += ['-p', previous]
+    commit = git(store.repo, 'commit-tree', store.tree(baseline.commit, changes), *parents,
+                 input='Snapshot explicitly submitted task output ' + run_id + '\n')
     git(store.repo, 'update-ref', ref, commit)
     return Snapshot(store, commit), set(changes)
 
 
-def published_source(store, run):
+def published_source(store, run, *, snapshot=None):
     """Reconstruct a published baseline when its local commit is unavailable."""
     kind = git(store.repo, 'cat-file', '--batch-check', input=run['source_head'] + '\n').split()
     if len(kind) == 3 and kind[1] == 'commit':
         return Snapshot(store, run['source_head'])
-    snapshot, path = runtime.run_metadata_snapshot(store.snapshot(), run['task_id'], run['run_id'], 'source.json')
+    snapshot, path = runtime.run_metadata_snapshot(snapshot or store.snapshot(), run['task_id'], run['run_id'], 'source.json')
     saved = snapshot.json(path, {})
     if (saved.get('schema_version') != 1 or any(saved.get(k) != run[k] for k in
             ('task_id', 'run_id', 'generation', 'definition_commit', 'source_head')) or
@@ -245,7 +251,9 @@ def preserved_files(work):
 
 def clear_snapshot_pin(store, run):
     ref = 'refs/task-runtime-snapshots/' + store.local.name + '/' + identity(run['task_id']) + '/' + identity(run['run_id'])
-    if git(store.repo, 'show-ref', '--verify', '--quiet', ref, predicate=True):
+    # A different local candidate can still hold unpublished output. Leave its
+    # own pin reachable while collecting the confirmed terminal run normally.
+    if git(store.repo, 'for-each-ref', '--format=%(objectname)', ref) == run['source_head']:
         git(store.repo, 'update-ref', '-d', ref, run['source_head'])
 
 
