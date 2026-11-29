@@ -632,7 +632,7 @@ def publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", d
     from . import signals
     from . import main_io
     delivery = (dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
-                if main_io.enabled(store.snapshot()) else signals.require_delivery(signals.sync(store, task_id=task_id)))
+                if main_io.enabled(Snapshot(store, result['authority_commit'])) else signals.require_delivery(signals.sync(store, task_id=task_id)))
     if outcome:
         from . import maintenance
         maintenance.maintain(store, task_id, run_id)
@@ -659,15 +659,16 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
     # workspace removal; never regenerate the requested operation's source.
     operation_path = store.local / "publications" / (identity(operation_id) + ".json")
     from . import main_io
-    authority_inbox = main_io.enabled(store.snapshot())
-    if input_results is not None and not authority_inbox:
-        raise TaskError('Bundled input results require main inbox storage')
     with store.lock(state_path.with_suffix(".lock")):
-        receipt = store.snapshot().metadata(CONTROL + "/operations/" + operation_id + ".json")
+        snapshot = store.snapshot()
+        authority_inbox = main_io.enabled(snapshot)
+        if input_results is not None and not authority_inbox:
+            raise TaskError('Bundled input results require main inbox storage')
+        receipt = snapshot.metadata(CONTROL + "/operations/" + operation_id + ".json")
         if receipt:
             if receipt["request_hash"] != digest(request):
                 raise TaskError("Operation ID was already used for another request")
-            return dict(receipt["result"], operation_id=operation_id, committed=True)
+            return dict(receipt["result"], operation_id=operation_id, committed=True, authority_commit=snapshot.commit)
         if operation_path.exists():
             preparation = json.loads(operation_path.read_text())
             if preparation["request_hash"] != digest(request):
@@ -675,7 +676,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             if preparation["has_checkpoint"]:
                 store.fetch(preparation["work_ref"])
         else:
-            run = check(store, task_id, run_id)
+            run = check(store, task_id, run_id, snapshot=snapshot)
             previous_work_ref = None
             workspace_evidence_id = None
             if outcome:
@@ -698,7 +699,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 # Schema 11 snapshots are local-only. Discard adopts no new
                 # workspace output, so use the durable accepted authority tree
                 # even when the publishing clone and its snapshot are gone.
-                source, touched = (store.snapshot() if authority_inbox else
+                source, touched = (snapshot if authority_inbox else
                                    Snapshot(store, run["source_head"])), set()
             preparation = {"request_hash": digest(request), "source_head": source.commit,
                            "previous_source": run["source_head"], "generation": run["generation"],
@@ -724,9 +725,9 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             atomic_json(operation_path, preparation)
         source = Snapshot(store, preparation["source_head"])
         if authority_inbox:
-            previous_run = dict(load_run(store.snapshot(), task_id, run_id)[2],
+            previous_run = dict(load_run(snapshot, task_id, run_id)[2],
                                 source_head=preparation['previous_source'])
-            baseline = source if discard_output else main_io.published_source(store, previous_run)
+            baseline = source if discard_output else main_io.published_source(store, previous_run, snapshot=snapshot)
         else:
             baseline = Snapshot(store, preparation["previous_source"])
         def apply(snapshot):
@@ -831,7 +832,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             changes[root(task_id, snapshot) + "/runtime.json"] = encode(runtime)
             changes[run_path(task_id, run_id, snapshot) + "/run.json"] = encode(run)
             return changes, run
-        return store.transact(operation_id, request, apply)
+        return store.transact(operation_id, request, apply, include_commit=True)
 
 
 def validate_heartbeat(run, state):

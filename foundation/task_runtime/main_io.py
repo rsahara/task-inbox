@@ -186,12 +186,12 @@ def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=Tr
     return Snapshot(store, commit), set(changes)
 
 
-def published_source(store, run):
+def published_source(store, run, *, snapshot=None):
     """Reconstruct a published baseline when its local commit is unavailable."""
     kind = git(store.repo, 'cat-file', '--batch-check', input=run['source_head'] + '\n').split()
     if len(kind) == 3 and kind[1] == 'commit':
         return Snapshot(store, run['source_head'])
-    snapshot, path = runtime.run_metadata_snapshot(store.snapshot(), run['task_id'], run['run_id'], 'source.json')
+    snapshot, path = runtime.run_metadata_snapshot(snapshot or store.snapshot(), run['task_id'], run['run_id'], 'source.json')
     saved = snapshot.json(path, {})
     if (saved.get('schema_version') != 1 or any(saved.get(k) != run[k] for k in
             ('task_id', 'run_id', 'generation', 'definition_commit', 'source_head')) or

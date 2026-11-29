@@ -232,8 +232,7 @@ def preserve_work_history(store, run):
     actual = store.remote_tip(ref)
     if actual is None:
         store.push(ref, head, None)
-        actual = store.remote_tip(ref)
-    if actual != head:
+    elif actual != head:
         raise TaskError('Worker history preservation is unconfirmed; retain the workspace')
 
 
@@ -349,6 +348,8 @@ def _retire_metadata(store, task_id, run_id, *, apply):
                     raise
                 if error.definite_rejection:
                     continue
+            else:
+                return dict(plan, status='retired')
             confirmed = store.snapshot()
             if all(path not in confirmed.entries for path in paths):
                 return dict(plan, status='retired')

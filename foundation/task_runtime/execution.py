@@ -264,12 +264,9 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                 steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
                 break
             value = worker_result(result_path, current)
-            runtime.publish(store, finish_id, task_id, run_id,
-                            outcome=value['outcome'], summary=value['summary'],
-                            completion_record=value.get('completion'), input_results=value.get('input_results'))
-            saved = runtime.load_run(store.snapshot(), task_id, run_id)[2]
-            if saved['status'] != value['outcome']:
-                raise TaskError('Terminal run readback failed; retain the execution ID')
+            saved = runtime.publish(store, finish_id, task_id, run_id,
+                                    outcome=value['outcome'], summary=value['summary'],
+                                    completion_record=value.get('completion'), input_results=value.get('input_results'))
             steps.append(dict(task_id=task_id, run_id=run_id, outcome=saved['status']))
             used.append(task_id)
             if saved['status'] != 'succeeded':

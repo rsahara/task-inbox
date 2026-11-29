@@ -126,7 +126,7 @@ protocol is `task-inbox-execution/v1`. Context contains `repository`, `remote`,
 and `result_path`. The executor supplies the script/agent and tools, reads the
 task instructions at the admitted definition, and performs its business work.
 It may publish intermediate outputs and acknowledge captured messages **after**
-durable save and readback. It leaves terminal `run finish` to this entrypoint.
+a successful publication. It leaves terminal `run finish` to this entrypoint.
 Adapters using an existing task driver must configure it to return its verified
 result before terminal finish. Do not give a worker authority to chain tasks.
 
@@ -280,7 +280,7 @@ An executor using `execute` can assemble this **worker prompt** from its context
 Process only the already-admitted task/run/generation in the supplied context.
 Read task.md and its linked business instructions in context.workspace at
 context.task_path. Use the declared inputs and preserve original operation IDs.
-Save and read back outputs before acknowledging captured requests. Return the
+Publish outputs successfully before acknowledging captured requests. Return the
 verified result and required completion evidence to the executor. Do not admit
 another run, finish the caller-owned lifecycle, or start a downstream task.
 ```

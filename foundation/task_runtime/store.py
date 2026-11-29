@@ -368,7 +368,8 @@ class Store:
             return self.transport.push(ref, candidate, expected, guard=guard)
         return self.transport.push(ref, candidate, expected)
 
-    def transact(self, operation_id, request, apply, *, initialize=False, attempt_ref=None, retry_unconfirmed=False):
+    def transact(self, operation_id, request, apply, *, initialize=False, attempt_ref=None, retry_unconfirmed=False,
+                 include_commit=False):
         from . import leases
         from .transport import TransportError
         identity(operation_id, "operation ID")
@@ -377,14 +378,17 @@ class Store:
         journal = self.local / "operations" / (operation_id + ".json")
         retention_ref = "refs/task-runtime-pending/" + self.local.name + "/" + operation_id
         fingerprint = digest(request)
-        def confirmed_result(state, receipt):
+        def confirmed_result(state, receipt, commit):
             state.update(done=True, receipt=receipt)
             atomic_json(journal, state)
             git(self.repo, "update-ref", "-d", retention_ref)
             self.issued_ids.pop(operation_id, None)
             self.issued_receipts.pop(receipt_path, None)
             self.issued_receipts.pop(reservation_path, None)
-            return dict(receipt["result"], operation_id=operation_id, committed=True)
+            result = dict(receipt["result"], operation_id=operation_id, committed=True)
+            if include_commit:
+                result["authority_commit"] = commit
+            return result
 
         with self.lock(journal.with_suffix(".lock")):
             state = json.loads(journal.read_text()) if journal.exists() else {"request_hash": fingerprint}
@@ -399,7 +403,7 @@ class Store:
                 if receipt:
                     if receipt["request_hash"] != fingerprint:
                         raise TaskError("Operation ID was already used for another request")
-                    return confirmed_result(state, receipt)
+                    return confirmed_result(state, receipt, tip)
                 # Multi-ref operations reserve their public identity before
                 # writing a candidate elsewhere. Every authority mutation must
                 # honor that binding, including after receipt retirement/GC.
@@ -410,6 +414,13 @@ class Store:
                         raise TaskError('Operation ID was already used for another request')
                 self.require_transport()
                 pending = state.get("pending")
+                if pending and state.get("done"):
+                    # A successful reply with no remote receipt can be retried
+                    # even after local Git has collected the unpinned candidate.
+                    kind = git(self.repo, "cat-file", "--batch-check=%(objecttype)", input=pending["candidate"] + "\n")
+                    if kind != "commit":
+                        state.pop("pending")
+                        pending = None
                 if attempt_ref:
                     # A create-only remote ref binds the original renewal
                     # across lost workspaces. It grants no execution authority.
@@ -438,6 +449,9 @@ class Store:
                     pending = None
                 if pending:
                     candidate = pending["candidate"]
+                    receipt = Snapshot(self, candidate).json(receipt_path)
+                    if not receipt or receipt.get("request_hash") != fingerprint:
+                        raise TaskError("Pending candidate differs from the original request")
                     guard = pending.get("guard")
                     git(self.repo, "update-ref", retention_ref, candidate)
                 else:
@@ -460,12 +474,11 @@ class Store:
                         try:
                             self.push(attempt_ref, candidate, None)
                         except (GitFailure, TransportError):
-                            pass
-                        frozen = self.fetch(attempt_ref, missing=True)
-                        if not frozen:
-                            raise TaskError("Renewal reservation is unknown; retry the same operation ID")
-                        if frozen != candidate:
-                            continue
+                            frozen = self.fetch(attempt_ref, missing=True)
+                            if not frozen:
+                                raise TaskError("Renewal reservation is unknown; retry the same operation ID")
+                            if frozen != candidate:
+                                continue
                     state["pending"] = {"expected": tip, "candidate": candidate}
                     if guard:
                         state["pending"]["guard"] = guard
@@ -494,7 +507,7 @@ class Store:
                     remote = Snapshot(self, self.fetch())
                     found = remote.metadata(receipt_path)
                     if found and found["request_hash"] == fingerprint and self.contains(remote.commit, candidate):
-                        return confirmed_result(state, found)
+                        return confirmed_result(state, found, candidate)
                     if (attempt_ref and remote.commit != tip and self.contains(remote.commit, tip) and
                             not self.contains(remote.commit, candidate)):
                         raise SupersededRenewal("Frozen renewal was superseded; check ownership before using a new operation ID") from None
@@ -505,15 +518,5 @@ class Store:
                         time.sleep(min(0.02 * (attempt + 1), 0.15))
                         continue
                     raise TaskError("Push outcome is unknown; retry operation " + operation_id) from None
-                confirmed = Snapshot(self, self.fetch())
-                found = confirmed.metadata(receipt_path)
-                if (not found and attempt < 7 and (tip is None or self.contains(confirmed.commit, tip))
-                        and not self.contains(confirmed.commit, candidate)):
-                    # The acknowledgement did not establish publication. Keep
-                    # the journal and re-enter the same receipt and CAS checks.
-                    time.sleep(min(0.02 * (attempt + 1), 0.15))
-                    continue
-                if not found or found["request_hash"] != fingerprint or not self.contains(confirmed.commit, candidate):
-                    raise TaskError("Publication readback failed; retain operation " + operation_id)
-                return confirmed_result(state, found)
+                return confirmed_result(state, receipt, candidate)
             raise TaskError("Concurrent updates exceeded retry limit; retry operation " + operation_id)
