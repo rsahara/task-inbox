@@ -91,7 +91,9 @@ receipts, signal data and, under schema 11, inbox messages. Legacy inboxes are
 separately read append-only streams; a notice ahead of the authority snapshot
 requires a retry. `--check` does not run signal
 sync, write shared refs, admit a run or start a worker. A condition adapter is trusted
-to be read-only.
+to be read-only. A stopped executor with missing or invalid terminal evidence
+is reported as ineligible with reason `invalid_executor_result`. Other selected
+tasks are still evaluated.
 
 Normal execution synchronizes signals, selects the first eligible task, persists
 the caller intent with the existing operation-receipt protocol, admits a run,

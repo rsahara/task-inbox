@@ -76,17 +76,17 @@ def read_value(snapshot, name):
     return validate(value, identity(value.get('task_id'), 'source task ID'))
 
 
-def put(store, task_id, run_id, value):
+def put(store, task_id, run_id, value, *, snapshot=None):
     state = runtime.local_state(store, task_id, run_id)
     with store.lock(state.with_suffix('.lock')):
-        return _put(store, task_id, run_id, value)
+        return _put(store, task_id, run_id, value, snapshot=snapshot)
 
 
-def _put(store, task_id, run_id, value):
+def _put(store, task_id, run_id, value, *, snapshot=None):
     value = validate(value, task_id)
-    snapshot = store.snapshot()
+    snapshot = snapshot or store.snapshot()
     require_enabled(snapshot)
-    run = runtime.check(store, task_id, run_id)
+    run = runtime.check(store, task_id, run_id, snapshot=snapshot)
     state = runtime.local_state(store, task_id, run_id)
     if not state.is_file():
         raise TaskError('Prepare the run before updating signals')

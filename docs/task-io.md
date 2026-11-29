@@ -143,6 +143,17 @@ python3 /path/to/task-inbox/bin/task-inbox io status \
   --task example --message-id request-123
 ```
 
+Use `io forward` when delivery completes a particular input. Supply the source
+`--task`, `--run-id` and `--message-id`, plus `--destination-task`,
+`--destination-message-id`, `--kind` and `--payload-file`. Schema 11
+appends the destination message and records the source result in one main
+commit. A successful push returns immediately. If the update is absent, the
+original input remains pending. Retry the same operation and payload within
+the run. A replacement run uses its own operation ID and the same destination
+message ID. On legacy separate refs, forwarding verifies the immutable
+destination message before acknowledging the source. Ordinary sends use the
+successful push response in either format.
+
 Under schema 11, `io complete` writes the accepted receipt in one authority
 transaction, independently of terminal finish. It does not snapshot dirty
 business files. Reuse the same operation ID and result body on retry. Accepted

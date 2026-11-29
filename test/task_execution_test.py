@@ -122,7 +122,7 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(result['next']['decisions'][0]['reason'], 'inbox_empty')
 
     def test_pending_finish_uses_its_original_result_before_inspecting_new_input(self):
-        self.setup_tasks()
+        self.setup_tasks('t', 'other')
         main_io.migrate(self.sa, 'main-inbox', drained=True)
         self.send()
         with patch.object(runtime, 'publish', side_effect=TaskError('finish interrupted')), self.assertRaisesRegex(TaskError, 'interrupted'):
@@ -134,8 +134,12 @@ class ExecutionTest(fixtures.RuntimeCase):
         wrong = json.loads(valid)
         wrong['task_id'] = 'another-task'
         path.write_text(json.dumps(wrong))
-        with self.assertRaisesRegex(TaskError, 'bind a terminal outcome'):
-            execution.plan(self.sa, ['t'])
+        self.send(task='other', mid='two')
+        def readiness():
+            return [(item['ready'], item['reason']) for item in execution.plan(self.sa, ['t', 'other'])['decisions']]
+        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
+        path.unlink()
+        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
         path.write_bytes(valid)
         read_inputs = execution.inputs
         def break_later_inputs(store, snapshot, task_id, interface):

@@ -56,9 +56,8 @@ def forward(store, args):
         # Deliberately refetch for each item, rather than drain a startup snapshot.
         message = messages[0]
         key = message['id']
-        task_io.send(store, 'forward-' + key, 'task-b', key, 'forwarded', message['payload'])
-        task_io.complete(store, 'result-' + key, 'task-a', args.run, key,
-                       dict(status='succeeded', destination_task='task-b', message_id=key))
+        task_io.forward(store, 'forward-' + args.run + '-' + key, 'task-a', args.run, key,
+                        'task-b', key, 'forwarded', message['payload'])
         processed.append(key)
         if len(processed) == 1:
             event('first-forwarded', message_id=key)

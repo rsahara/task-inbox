@@ -40,6 +40,28 @@ class TaskIOTest(fixtures.RuntimeCase):
         self.assertIsNone(reader.remote_tip(run['heartbeat_ref']))
         self.assertEqual(reader.snapshot().json('.task-system/config.json')['authority_ref'], store.ref)
 
+    def test_legacy_forward_keeps_the_input_until_the_exact_destination_is_visible(self):
+        from task_runtime import signals
+        self.setup_io()
+        self.add('target')
+        signals.enable(self.sa, 'signals')
+        self.send()
+        self.start()
+        args = ('transfer', 't', 'r', 'one', 'target', 'out', 'example', {'value': 'one'})
+        push = task_io.IOStore.push
+        def miss_send(stream, ref, candidate, expected, **kwargs):
+            if stream.manifest['task_id'] == 'target' and expected:
+                return
+            return push(stream, ref, candidate, expected, **kwargs)
+        with patch.object(task_io.IOStore, 'push', new=miss_send), self.assertRaisesRegex(TaskError, 'message not found'):
+            task_io.forward(self.sa, *args)
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'pending')
+        self.assertEqual(task_io.pending(self.sb, 'target')['messages'], [])
+        result = task_io.forward(self.sa, *args)
+        self.assertEqual(task_io.forward(self.sb, *args), result)
+        self.assertEqual([m['id'] for m in task_io.pending(self.sb, 'target')['messages']], ['out'])
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
+
     def test_upgrade_keeps_existing_default_inbox_and_pending_messages(self):
         self.add(); sent = self.send(); run = self.start()
         self.assertEqual(self.sb.snapshot().json('.task-system/config.json')['io_ref_prefix'], 'task-io')

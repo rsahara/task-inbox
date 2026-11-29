@@ -87,6 +87,10 @@ def condition(store, program, snapshot, task, values):
     return dict(ready=value['ready'], reason=value['reason'])
 
 
+class InvalidExecutorResult(TaskError):
+    """The stopped executor did not leave a usable terminal result."""
+
+
 def stopped_result(store, snapshot, task_id, run_id):
     """Find the owning executor's result without launching another worker."""
     state = runtime.local_state(store, task_id, run_id)
@@ -120,13 +124,23 @@ def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None,
     for task_id in task_ids:
         task, active = runtime.load_task(snapshot, task_id)
         interface = interfaces.declaration(task)
-        finish_run = next((slot['run_id'] for slot in active['slots'].values() if slot.get('run_id')
-                           and stopped_result(store, snapshot, task_id, slot['run_id'])), None)
-        if finish_run:
-            # A saved result belongs to the original input plan. New input is
-            # evaluated after the original run has closed.
-            decisions.append(dict(task_id=task_id, ready=True, reason='finish_pending', finish_run_id=finish_run,
-                                  message_ids=[], ignored_message_ids=[], signals=[], interface=interface))
+        stopped = None
+        for slot in active['slots'].values():
+            if not slot.get('run_id'):
+                continue
+            try:
+                result = stopped_result(store, snapshot, task_id, slot['run_id'])
+            except InvalidExecutorResult:
+                stopped = dict(ready=False, reason='invalid_executor_result')
+                continue
+            if result:
+                stopped = dict(ready=True, reason='finish_pending', finish_run_id=slot['run_id'])
+                break
+        if stopped:
+            # Recovery belongs to the original inputs. Other tasks can still
+            # be planned when a stopped executor left unusable evidence.
+            decisions.append(dict(task_id=task_id, message_ids=[], ignored_message_ids=[],
+                                  signals=[], interface=interface, **stopped))
             continue
         if interface['readiness'] == 'inbox' and task['execution']['max_runners'] != 1:
             raise TaskError('Inbox execution requires max_runners=1')
@@ -190,17 +204,17 @@ def select(store, execution_id, index, task_ids, *, condition_adapter, force, us
 
 def worker_result(path, run):
     if not path.is_file() or path.is_symlink() or path.stat().st_size > 262144:
-        raise TaskError('Executor must write a bounded result file before returning success')
+        raise InvalidExecutorResult('Executor must write a bounded result file before returning success')
     try:
         value = json.loads(path.read_text())
     except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
-        raise TaskError('Executor must supply a readable JSON result for the original run') from None
+        raise InvalidExecutorResult('Executor must supply a readable JSON result for the original run') from None
     if (not isinstance(value, dict) or value.get('protocol') != PROTOCOL
             or type(value.get('generation')) is not int
             or any(value.get(k) != run[k] for k in ('task_id', 'run_id', 'generation'))
             or value.get('outcome') not in ('succeeded', 'failed', 'cancelled')
             or not isinstance(value.get('summary'), str)):
-        raise TaskError('Executor result must bind a terminal outcome to this run generation')
+        raise InvalidExecutorResult('Executor result must bind a terminal outcome to this run generation')
     return value
 
 

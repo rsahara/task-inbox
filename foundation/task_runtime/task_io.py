@@ -1,5 +1,6 @@
 """Durable task inboxes and run streams; execution authority stays on main."""
 import copy
+import json
 import re
 import uuid
 
@@ -166,11 +167,15 @@ def bounded(value):
     return copy.deepcopy(value)
 
 
+def envelope(message_id, kind, payload):
+    return dict(schema_version=1, id=identity(message_id, 'message ID'),
+                kind=identity(kind, 'message kind'), payload=bounded(payload))
+
+
 def send(store, operation_id, task_id, message_id, kind, payload, *, authority=None):
     authority = authority or store.snapshot()
     runtime.load_task(authority, task_id)  # A paused task can still receive requests.
-    identity(message_id, 'message ID'); identity(kind, 'message kind')
-    message = dict(schema_version=1, id=message_id, kind=kind, payload=bounded(payload))
+    message = envelope(message_id, kind, payload)
     from . import main_io
     if main_io.enabled(authority):
         result = store.transact(operation_id, dict(kind='io-send', task_id=task_id, message=message),
@@ -310,6 +315,45 @@ def _receipt(store, task_id, run_id, message_id, run):
                    result_path=path, result_sha256=digest(record))
 
 
+def _main_receipt(snapshot, task_id, run_id, message_id, value):
+    from . import main_io
+    run = runtime.load_run(snapshot, task_id, run_id, live=True)[2]
+    changes = main_io.complete_changes(snapshot, task_id, run, {message_id: value})
+    path = receipt_path(task_id, message_id, snapshot)
+    return changes, json.loads(changes[path]) if path in changes else snapshot.json(path)
+
+
+def forward(store, operation_id, task_id, run_id, message_id, destination_task,
+            destination_message_id, kind, payload, *, authority=None):
+    """Deliver an immutable message and complete the input that requested it."""
+    from . import main_io
+    identity(operation_id, 'operation ID')
+    if (task_id, message_id) == (destination_task, destination_message_id):
+        raise TaskError('Forwarding requires a different destination message')
+    outgoing = envelope(destination_message_id, kind, payload)
+    result = dict(status='succeeded', destination_task=destination_task, message_id=destination_message_id)
+    request = dict(kind='run-io-forward', task_id=task_id, run_id=run_id, message_id=message_id,
+                   destination_task=destination_task, message=outgoing)
+    authority = authority or store.snapshot()
+    if main_io.enabled(authority):
+        def accept(snapshot):
+            changes, receipt = _main_receipt(snapshot, task_id, run_id, message_id, result)
+            changes.update(main_io.append(snapshot, destination_task, outgoing))
+            return changes, receipt
+        return store.transact(operation_id, request, accept, accept_push=True)
+
+    def deliver(snapshot):
+        # Legacy destination inboxes are separate append-only refs. Check the
+        # exact envelope only when the source receipt is about to be committed.
+        send_id = digest(dict(kind='io-forward-send', operation_id=operation_id))
+        send(store, send_id, destination_task, destination_message_id, kind, payload, authority=snapshot)
+        saved, _ = message(store, destination_task, destination_message_id, authority=snapshot)
+        if saved != outgoing:
+            raise MessageConflict('Forwarded message differs from the requested envelope')
+
+    return _complete(store, operation_id, task_id, run_id, message_id, result, request=request, before_ack=deliver)
+
+
 def complete(store, operation_id, task_id, run_id, message_id, value, *, authority=None):
     """Save a candidate and accept it with one caller-owned retry identity."""
     identity(operation_id, 'operation ID')
@@ -318,11 +362,7 @@ def complete(store, operation_id, task_id, run_id, message_id, value, *, authori
         request = dict(kind='run-io-complete', task_id=task_id, run_id=run_id,
                        message_id=message_id, result=value)
         def accept(snapshot):
-            run = runtime.load_run(snapshot, task_id, run_id, live=True)[2]
-            changes = main_io.complete_changes(snapshot, task_id, run, {message_id: value})
-            path = receipt_path(task_id, message_id, snapshot)
-            import json
-            return changes, json.loads(changes[path]) if path in changes else snapshot.json(path)
+            return _main_receipt(snapshot, task_id, run_id, message_id, value)
         return store.transact(operation_id, request, accept)
     try:
         return _complete(store, operation_id, task_id, run_id, message_id, value)
@@ -340,12 +380,13 @@ def complete(store, operation_id, task_id, run_id, message_id, value, *, authori
         raise
 
 
-def _complete(store, operation_id, task_id, run_id, message_id, value):
+def _complete(store, operation_id, task_id, run_id, message_id, value, *, request=None, before_ack=None):
     value = bounded(value)
     if value.get('status') not in ('succeeded', 'failed', 'superseded'):
         raise TaskError('Only a reconciled terminal result can be acknowledged')
-    request = dict(kind='run-io-complete', task_id=task_id, run_id=run_id,
-                   message_id=message_id, result=value)
+    if request is None:
+        request = dict(kind='run-io-complete', task_id=task_id, run_id=run_id,
+                       message_id=message_id, result=value)
     if not store.snapshot().metadata(CONTROL + '/operations/' + operation_id + '.json'):
         fingerprint = digest(request)
         def reserve(snapshot):
@@ -369,11 +410,11 @@ def _complete(store, operation_id, task_id, run_id, message_id, value):
             raise TaskError('Saved result differs from the completion request')
         location = receipt_path(task_id, message_id, snapshot)
         prior = snapshot.json(location)
-        if prior:
-            if prior['message_sha256'] != receipt['message_sha256'] or prior['result'] != receipt['result']:
-                raise TaskError('Message already completed with a different result')
-            return {}, prior
-        return {location: encode(receipt)}, receipt
+        if prior and (prior['message_sha256'] != receipt['message_sha256'] or prior['result'] != receipt['result']):
+            raise TaskError('Message already completed with a different result')
+        if before_ack:
+            before_ack(snapshot)
+        return ({}, prior) if prior else ({location: encode(receipt)}, receipt)
     # Store replays the original receipt before apply, including after run
     # retirement. Never require live ownership just to read an accepted result.
     return store.transact(operation_id, request, apply)

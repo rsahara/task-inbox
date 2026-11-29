@@ -50,6 +50,48 @@ class MainInboxTest(RuntimeCase):
         runtime.publish(self.sa, 'first', 'source', 'one')
         self.assertEqual(self.sb.snapshot().read(path), b'original')
 
+    def test_forward_is_one_push_and_missing_update_leaves_the_source_retryable(self):
+        task_io.send(self.sa, 'send', 'source', 'input', 'work', {})
+        self.run_source('one', [])
+        args = ('source', 'one', 'input', 'viewer', 'out', 'work', {'count': 1})
+        with patch.object(self.sa, 'push', return_value=None) as dropped:
+            task_io.forward(self.sa, 'first', *args)
+        dropped.assert_called_once()
+        self.assertEqual(task_io.status(self.sb, 'source', 'input')['status'], 'pending')
+        self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
+        self.finish('one')
+        self.run_source('two', [])
+        args = ('source', 'two', *args[2:])
+        with patch.object(self.sa, 'push', wraps=self.sa.push) as pushed:
+            completed = task_io.forward(self.sa, 'second', *args)
+        pushed.assert_called_once()
+        _, commit, parent = pushed.call_args.args
+        from task_runtime.store import Snapshot
+        for tree, present in [(Snapshot(self.sb, self.sb.fetch()), True), (Snapshot(self.sa, parent), False)]:
+            self.assertIs(bool(tree.json(main_io.inbox(tree, 'viewer') + 'out.json')), present)
+            self.assertIs(bool(tree.json(task_io.receipt_path('source', 'input', tree))), present)
+        self.assertEqual(self.sb.fetch(), commit)
+        self.assertEqual(completed['result'], dict(status='succeeded', destination_task='viewer', message_id='out'))
+        self.start('consumer', task='viewer')
+        task_io.complete(self.sb, 'consume', 'viewer', 'consumer', 'out', {'status': 'succeeded'})
+        self.finish('two')
+        self.assertEqual(task_io.forward(self.sb, 'second', *args), completed)
+        self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
+        with self.assertRaisesRegex(TaskError, 'another request'):
+            task_io.forward(self.sb, 'second', *args[:-1], {'changed': True})
+
+    def test_forward_refuses_to_consume_the_source_on_concurrent_destination_conflict(self):
+        task_io.send(self.sa, 'source-input', 'source', 'input', 'work', {})
+        self.start('one', task='source')
+        push = self.sa.push
+        def race(ref, candidate, expected):
+            task_io.send(self.sb, 'concurrent', 'viewer', 'out', 'work', {'different': True})
+            return push(ref, candidate, expected)
+        with patch.object(self.sa, 'push', side_effect=race), self.assertRaises(task_io.MessageConflict):
+            task_io.forward(self.sa, 'transfer', 'source', 'one', 'input', 'viewer', 'out', 'work', {})
+        self.assertEqual(task_io.status(self.sb, 'source', 'input')['status'], 'pending')
+        self.assertEqual(task_io.message(self.sb, 'viewer', 'out')[0]['payload'], {'different': True})
+
     def test_separate_input_acknowledgement_stays_pending_until_accepted(self):
         task_io.send(self.sa, 'send', 'source', 'input', 'work', {})
         self.run_source('one', [])

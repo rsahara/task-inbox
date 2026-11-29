@@ -365,7 +365,18 @@ class Store:
         return git(self.repo, "commit-tree", tree, *parents, input=message + "\n")
 
     def contains(self, head, commit):
-        return bool(head and git(self.repo, "merge-base", "--is-ancestor", commit, head, predicate=True))
+        if not head:
+            return False
+        try:
+            return git(self.repo, "merge-base", "--is-ancestor", commit, head, predicate=True)
+        except GitFailure as error:
+            # A successful push can leave only a local candidate, later pruned.
+            # Distinguish that case from a missing authority or a Git failure.
+            if error.diagnostic.get("exit_code") == 128 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+                types = git(self.repo, "cat-file", "--batch-check=%(objecttype)", input=f"{head}\n{commit}\n")
+                if types.splitlines() == ["commit", commit + " missing"]:
+                    return False
+            raise
 
     def push(self, ref, candidate, expected, *, guard=None):
         self.require_transport()
