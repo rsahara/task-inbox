@@ -22,8 +22,6 @@ def parser():
     init.add_argument("--index", help="Repository-relative JSON index file")
     init.add_argument("--task-root", help="Default directory for new tasks")
     commands.add_parser("transport-check", help="Read-only transport capability and ref/object diagnostics")
-    cutover = commands.add_parser('migrate-publications', help='Upgrade saved publication preparations on this checkout')
-    cutover.add_argument('--confirm-writers-drained', action='store_true')
     execute = commands.add_parser('execute', help='Check readiness, run a task, and optionally continue')
     execute.add_argument('--task', action='append', required=True, help='Allowed task ID; repeat in selection order')
     execute.add_argument('--check', action='store_true', help='Read-only readiness plan; never admit or launch')
@@ -175,9 +173,6 @@ def dispatch(args):
     store = Store(args.repo, args.remote, args.branch, transport_adapter=args.transport_adapter)
     if args.command == "transport-check":
         return store.preflight()
-    if args.command == 'migrate-publications':
-        from . import publication_migration
-        return publication_migration.migrate(store, drained=args.confirm_writers_drained)
     operation = identity(args.operation_id, "operation ID") if args.operation_id else None
     generated = operation is None
     admission = ((args.command == 'run' and args.action == 'start')

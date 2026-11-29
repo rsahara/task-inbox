@@ -671,10 +671,9 @@ def read_preparation(operation_path):
         saved = json.loads(operation_path.read_text())
     except FileNotFoundError:
         return None
-    original = saved.get('request')
-    if original is None:
-        raise TaskError('Run migrate-publications on the owning checkout before using this preparation')
-    if digest(original) != saved['request_hash']:
+    if not isinstance(saved, dict) or not isinstance(saved.get('request'), dict):
+        raise TaskError('Invalid saved publication request')
+    if digest(saved['request']) != saved.get('request_hash'):
         raise TaskError('Stored publication request does not match its fingerprint')
     return saved
 

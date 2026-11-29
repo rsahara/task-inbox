@@ -351,47 +351,11 @@ operation receipts must not be pruned by normal
 clients. This is a cooperative-writer protocol, not an authorization boundary
 against a writer able to arbitrarily rewrite repository history.
 
-### Upgrading saved publication preparations
-
-The local preparation now stores the finish request alongside its frozen output.
-The operation journal still binds the exact request before the first push. A
-direct `run finish` checks explicit and deferred input results against existing
-receipts. Before a push candidate exists, the caller can correct the input
-results while keeping the same outcome, evidence and frozen output. The
-generic executor accepts only still-pending inputs for an unchanged message.
-
-1. Pause admissions on all writers for this authority and let running workers
-   finish. Keep the original binary and checkout available during the cutover.
-2. On each owning checkout, use the new binary with the usual repository,
-   remote, branch and transport options:
-
-   ```sh
-   bin/task-inbox --repo /path/to/task-data migrate-publications --confirm-writers-drained
-   ```
-
-   The command edits only the checkout's local preparation files. It converts
-   a stopped generic executor's unsent finish if the original worker result
-   matches the old request fingerprint and the frozen source is valid.
-   It archives preparations for settled operations and keeps the originals
-   under `publications-before-cutover` beside the local journals. Repeating the
-   command continues an interrupted cutover. A fresh checkout has nothing to convert.
-3. Exit status 2 lists blocked operation IDs. Settle an outstanding candidate
-   with its original writer and operation ID. If an unfinished request cannot
-   be reconstructed, verify that the original worker has stopped and reconcile
-   pending Git writes and external effects. To reset only that run, use the
-   existing recovery command with the verified reason:
-
-   ```sh
-   bin/task-inbox --repo /path/to/task-data --operation-id reset-example \
-     run recover --task example --run-id original-run --confirm-stopped \
-     --confirm-operations-settled --evidence 'Original worker stopped and effects reconciled'
-   ```
-
-   Recovery records `lost` and releases that slot. Accepted receipts and published
-   outputs stay on the authority. Unaccepted inputs remain eligible, and the
-   frozen source and recovery evidence stay available for inspection.
-4. Repeat the cutover on any checkout that reported blocked operations. Resume
-   admissions with the new writers when all report `needs_attention: false`.
+The local preparation stores the full publication request and its fingerprint
+alongside the frozen output. The generic executor can replay that same finish
+after the worker result file has been edited or removed. For a direct
+`run finish`, input results can be corrected until the first Git push candidate
+exists. The frozen output, outcome, and other finish arguments stay bound.
 
 ## Heartbeats, cancellation and recovery
 

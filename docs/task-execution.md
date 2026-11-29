@@ -214,8 +214,7 @@ adapter or policy requires reconciling that invocation before using a new one.
 Selection saves a random run ID and the input plan at its allocation commit.
 Admission and finish use `start-<run_id>` and `finish-<run_id>`. Retries
 reconcile the original start receipt before using the run and search only
-its lifetime, even with a caller-supplied execution ID. To upgrade writers with
-saved publication attempts, follow the [one-time publication cutover](task-runtime.md#upgrading-saved-publication-preparations).
+its lifetime, even with a caller-supplied execution ID.
 
 A previously finished step is read back, its signal delivery and normal cleanup
 are reconciled, and it is never relaunched. A surviving local

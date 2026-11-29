@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import task_runtime_test as fixtures
 import task_lease_test as shared
-from task_runtime import execution, git_support, interfaces, leases, lifecycle, main_io, maintenance, publication_migration, runtime, signals, task_io
+from task_runtime import execution, git_support, interfaces, leases, lifecycle, main_io, maintenance, runtime, signals, task_io
 from task_runtime.store import CONTROL, GitFailure, TaskError, atomic_json, digest
 
 
@@ -61,94 +61,6 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         with patch.object(runtime, 'publish', side_effect=TaskError('before finish')), self.assertRaisesRegex(TaskError, 'before finish'):
             self.execute('original', force=multi)
         return runtime.list_runs(self.sb.snapshot(), 't')[0]
-
-    def old_preparation(self, run, *, pending=False):
-        rid = run['run_id']
-        args = execution.finish_arguments(execution.worker_result(self.result_file(rid), run))
-        del args['pending_inputs_only']
-        failure = patch.object(self.sa, 'push' if pending else 'transact', side_effect=KeyboardInterrupt)
-        with failure, self.assertRaises(KeyboardInterrupt):
-            runtime.publish(self.sa, 'finish-' + rid, 't', rid, **args)
-        path = self.sa.local / 'publications' / ('finish-' + rid + '.json')
-        saved = json.loads(path.read_text())
-        del saved['request']
-        atomic_json(path, saved)
-        return path, saved
-
-    def test_cutover_converts_an_unsent_finish_and_reuses_the_frozen_report(self):
-        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
-        rid = run['run_id']
-        path, old = self.old_preparation(run)
-        self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'invalid_executor_result')
-        head = self.sb.snapshot().commit
-        with self.assertRaisesRegex(TaskError, 'drained'):
-            publication_migration.migrate(self.sa)
-        self.assertEqual(publication_migration.migrate(self.sa, drained=True),
-                         dict(converted=1, archived=0, blocked=[], needs_attention=False))
-        self.assertEqual(self.sb.snapshot().commit, head)
-        self.assertEqual(json.loads(path.read_text())['source_head'], old['source_head'])
-        self.assertEqual(json.loads((self.sa.local / 'publications-before-cutover' / path.name).read_text()), old)
-        self.assertEqual(publication_migration.migrate(self.sa, drained=True)['converted'], 0)
-        report = self.result_file(rid).parent / 'work' / run['data_path'] / 'report.txt'
-        report.write_text('later edit')
-        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            done = self.execute('new-id')
-        self.assertEqual(done['steps'][0]['outcome'], 'succeeded')
-        self.assertEqual(self.sb.snapshot().read(run['data_path'] + '/report.txt'), b'original report')
-
-    def test_cutover_on_a_fresh_checkout_uses_no_remote_or_new_operation(self):
-        self.git(self.a, 'remote', 'set-url', 'origin', str(self.base / 'absent-remote'))
-        result = self.command(sys.executable, str(fixtures.ROOT / 'bin/task-inbox'), '--repo', str(self.a),
-                              'migrate-publications', '--confirm-writers-drained')
-        self.assertEqual(json.loads(result.stdout), dict(converted=0, archived=0, blocked=[], needs_attention=False))
-
-    def test_cutover_keeps_a_matching_old_request_with_an_unknown_input_blocked(self):
-        run = self.stop_before_finish(input_results={'absent': {'status': 'succeeded'}})
-        # The old writer could freeze the result before validating its inputs.
-        with patch.object(runtime, 'finish_inputs', return_value={}):
-            path, old = self.old_preparation(run)
-        result = publication_migration.migrate(self.sa, drained=True)
-        self.assertTrue(result['needs_attention'])
-        self.assertEqual((result['converted'], result['archived']), (0, 0))
-        self.assertIn('not present', result['blocked'][0]['reason'])
-        self.assertEqual(json.loads(path.read_text()), old)
-        self.assertEqual(runtime.load_run(self.sb.snapshot(), 't', run['run_id'])[2]['status'], 'running')
-
-    def test_cutover_retains_an_unverifiable_request_until_only_its_run_is_reset(self):
-        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
-        rid = run['run_id']
-        path, old = self.old_preparation(run)
-        result = self.result_file(rid)
-        atomic_json(result, dict(json.loads(result.read_text()), summary='changed'))
-        task_io.complete(self.sb, 'already-accepted', 't', rid, 'one', {'status': 'failed'})
-        blocked = publication_migration.migrate(self.sa, drained=True)
-        self.assertTrue(blocked['needs_attention'])
-        self.assertEqual(blocked['blocked'][0]['operation_id'], path.stem)
-        self.assertEqual(json.loads(path.read_text()), old)
-        runtime.recover(self.sb, 'reset-old-run', 't', rid, stopped=True, settled=True, evidence='fixture verified')
-        self.assertEqual(publication_migration.migrate(self.sa, drained=True)['archived'], 1)
-        self.assertFalse(path.exists())
-        self.assertEqual(self.git(self.a, 'show', old['source_head'] + ':' + run['data_path'] + '/report.txt'), 'original report')
-        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'failed')
-        self.assertEqual([m['id'] for m in task_io.pending(self.sb, 't')['messages']], ['two'])
-        self.assertIsNone(runtime.load_task(self.sb.snapshot(), 't')[1]['slots']['1']['run_id'])
-
-    def test_cutover_waits_for_the_exact_old_push_candidate(self):
-        run = self.stop_before_finish()
-        path, old = self.old_preparation(run, pending=True)
-        journal = self.sa.local / 'operations' / path.name
-        pending = json.loads(journal.read_text())['pending']
-        self.assertTrue(publication_migration.migrate(self.sa, drained=True)['needs_attention'])
-        self.assertEqual(json.loads(path.read_text()), old)
-        self.assertEqual(json.loads(journal.read_text())['pending'], pending)
-        # The transaction pins a candidate before writing its journal.
-        retained = journal.with_suffix('.held')
-        journal.rename(retained)
-        self.assertTrue(publication_migration.migrate(self.sa, drained=True)['needs_attention'])
-        retained.rename(journal)
-        self.sa.push(self.sa.ref, pending['candidate'], pending['expected'])
-        self.assertEqual(publication_migration.migrate(self.sa, drained=True)['archived'], 1)
-        self.assertEqual(self.sb.snapshot().commit, pending['candidate'])
 
     def test_missing_workspace_and_invalid_exit_code_never_acknowledge_inputs(self):
         run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
