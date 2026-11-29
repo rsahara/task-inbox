@@ -179,9 +179,15 @@ def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=Tr
             entry = ('100755', *entry[1:])
         if baseline.entries.get(path) != entry:
             changes[path] = entry
-    commit = store.commit(baseline.commit, changes, 'Snapshot explicitly submitted task output ' + run_id)
-    # Keep an ambiguous publication's objects alive without exposing work refs.
     ref = 'refs/task-runtime-snapshots/' + store.local.name + '/' + identity(task_id) + '/' + identity(run_id)
+    # The tree is relative to the accepted baseline. Keep earlier attempts
+    # reachable too, so an unaccepted push can still replay after local GC.
+    previous = git(store.repo, 'for-each-ref', '--format=%(objectname)', ref)
+    parents = ['-p', baseline.commit]
+    if previous and previous != baseline.commit:
+        parents += ['-p', previous]
+    commit = git(store.repo, 'commit-tree', store.tree(baseline.commit, changes), *parents,
+                 input='Snapshot explicitly submitted task output ' + run_id + '\n')
     git(store.repo, 'update-ref', ref, commit)
     return Snapshot(store, commit), set(changes)
 

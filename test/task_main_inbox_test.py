@@ -37,6 +37,30 @@ class MainInboxTest(RuntimeCase):
     def finish(self, rid, **kwargs):
         return runtime.publish(self.sa, 'finish-' + rid, 'source', rid, outcome='succeeded', **kwargs)
 
+    def test_unaccepted_publication_remains_replayable_after_another_preparation_and_gc(self):
+        work = self.run_source('one', [])
+        path = 'tasks/source/data/report.txt'
+        self.output(work, path, b'original')
+        with patch.object(self.sa, 'push', return_value=None):
+            runtime.publish(self.sa, 'first', 'source', 'one')
+        self.output(work, path, b'changed')
+        with patch.object(self.sa, 'push', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            runtime.publish(self.sa, 'second', 'source', 'one')
+        git(self.a, 'prune', '--expire=now')
+        runtime.publish(self.sa, 'first', 'source', 'one')
+        self.assertEqual(self.sb.snapshot().read(path), b'original')
+
+    def test_separate_input_acknowledgement_stays_pending_until_accepted(self):
+        task_io.send(self.sa, 'send', 'source', 'input', 'work', {})
+        self.run_source('one', [])
+        args = (self.sa, 'ack', 'source', 'one', 'input', {'status': 'succeeded'})
+        with patch.object(self.sa, 'push', return_value=None), self.assertRaisesRegex(TaskError, 'readback failed'):
+            task_io.complete(*args)
+        self.assertEqual(task_io.status(self.sb, 'source', 'input')['status'], 'pending')
+        task_io.complete(*args)
+        self.finish('one')
+        self.assertEqual(task_io.status(self.sb, 'source', 'input')['status'], 'succeeded')
+
     def test_changed_and_per_run_delivery_exact_ids_and_atomic_finish(self):
         signals.subscribe(self.sa, 'sub-a', 'source', 'viewer', signal_id='data-a')
         signals.subscribe(self.sa, 'sub-b', 'source', 'observer', signal_id='data-b', on='run')
@@ -573,6 +597,20 @@ class MainInboxTest(RuntimeCase):
 
 
 class InboxMigrationTest(RuntimeCase):
+    def test_replaying_legacy_finish_after_migration_does_not_emit_new_notifications(self):
+        self.add('source', interface=interface())
+        self.add('viewer', interface=interface())
+        signals.enable(self.sa, 'enable-signals')
+        self.start('old', task='source')
+        self.prepare('old', task='source')
+        signals.put(self.sa, 'source', 'old', signal())
+        runtime.publish(self.sa, 'finish-old', 'source', 'old', outcome='succeeded')
+        main_io.migrate(self.sa, 'migrate', drained=True)
+        signals.subscribe(self.sa, 'sub', 'source', 'viewer', signal_id='data-a', initial='current')
+        before = self.sb.fetch()
+        runtime.publish(self.sa, 'finish-old', 'source', 'old', outcome='succeeded')
+        self.assertEqual(self.sb.fetch(), before)
+
     def test_existing_messages_receipts_and_busy_fence(self):
         self.add()
         task_io.send(self.sa, 'request', 't', 'one', 'work', {})

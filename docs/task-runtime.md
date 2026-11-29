@@ -337,8 +337,10 @@ push can no longer succeed: the same request is revalidated against current main
 Prepared publication output remains fixed. A successful conditional push
 completes output and inbox publication immediately. Publish and finish return
 `authority_commit`, the original commit containing the accepted receipt.
-Execution grants and deletion of recovery evidence require an authoritative
-record before a caller can act on them. A later invocation with the
+Execution grants, separate input acknowledgements, and deletion of recovery
+evidence require an authoritative record before a caller can act on them.
+The executor's normal pending-work check can retry its original finish if the
+same run still holds its slot. A later invocation with the
 same operation ID checks the authority branch. If its receipt is missing,
 it retries the original request under the same conditional-write rules.
 The branch must not be force-rewritten, and

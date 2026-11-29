@@ -1,5 +1,6 @@
 """Caller-owned execution entrypoint; tasks describe work, never their executor."""
 from contextlib import ExitStack
+from functools import partial
 import hashlib
 import json
 import os
@@ -189,6 +190,7 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
             store.bind_new_operation(operation(execution_id, phase, index), store.issued_ids[execution_id])
     store.transact(operation(execution_id, 'begin'), request, lambda snapshot: ({}, {'execution_id': execution_id}))
     steps, used = [], []
+    finish = None
     reason, attention = 'limit_reached', False
     with store.lock(store.local / ('execute-' + digest(execution_id) + '.lock')), ExitStack() as lifetime:
         for index in range(limit):
@@ -264,9 +266,10 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                 steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
                 break
             value = worker_result(result_path, current)
-            saved = runtime.publish(store, finish_id, task_id, run_id,
-                                    outcome=value['outcome'], summary=value['summary'],
-                                    completion_record=value.get('completion'), input_results=value.get('input_results'))
+            finish = partial(runtime.publish, store, finish_id, task_id, run_id,
+                             outcome=value['outcome'], summary=value['summary'],
+                             completion_record=value.get('completion'), input_results=value.get('input_results'))
+            saved = finish()
             steps.append(dict(task_id=task_id, run_id=run_id, outcome=saved['status']))
             used.append(task_id)
             if saved['status'] != 'succeeded':
@@ -275,7 +278,17 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
         # Recheck after releasing the last task's slot. Arrivals in the close
         # gap remain durable and are visible to this caller or its next trigger.
         delivery = signals.sync(store)
-        remaining = plan(store, task_ids, condition_adapter=checker, used=used)
+        snapshot = store.snapshot()
+        def still_owned(authority):
+            slots = runtime.load_task(authority, task_id)[1]['slots']
+            return slots.get(str(current['slot_id']), {}).get('run_id') == run_id
+        if finish and still_owned(snapshot):
+            # The normal pending-work check found our original slot still held.
+            finish()
+            snapshot = store.snapshot()
+            if still_owned(snapshot):
+                raise TaskError('Finish is still pending; retry execution ' + execution_id)
+        remaining = plan(store, task_ids, condition_adapter=checker, used=used, snapshot=snapshot)
         return dict(protocol=PROTOCOL, execution_id=execution_id, steps=steps, reason=reason,
                     needs_attention=attention or delivery['needs_attention'], notifications=delivery,
                     next=remaining, pending_tasks=[d['task_id'] for d in remaining['decisions'] if d['ready']])

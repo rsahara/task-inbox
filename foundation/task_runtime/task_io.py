@@ -323,7 +323,7 @@ def complete(store, operation_id, task_id, run_id, message_id, value, *, authori
             path = receipt_path(task_id, message_id, snapshot)
             import json
             return changes, json.loads(changes[path]) if path in changes else snapshot.json(path)
-        return store.transact(operation_id, request, accept, accept_push=True)
+        return store.transact(operation_id, request, accept)
     try:
         return _complete(store, operation_id, task_id, run_id, message_id, value)
     except TaskError as error:

@@ -567,9 +567,9 @@ def names(repo, *args):
     return [p.decode() for p in git(repo, *args, binary=True).split(b"\0") if p]
 
 
-def source_snapshot(store, task_id, run_id, state, run, *, include_signals=True):
+def source_snapshot(store, task_id, run_id, state, run, *, include_signals=True, snapshot=None):
     from . import main_io
-    if main_io.enabled(store.snapshot()):
+    if main_io.enabled(snapshot or store.snapshot()):
         return main_io.workspace_snapshot(store, task_id, run_id, state, run, include_signals=include_signals)
     work = Path(state["path"])
     if not state.get("prepared") or state["generation"] != run["generation"]:
@@ -627,12 +627,17 @@ def checkpoint_ref(store, ref, source):
 
 
 def publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", discard_output=False, completion_record=None, input_results=None):
-    result = _publish(store, operation_id, task_id, run_id, outcome=outcome,
+    result, authority = _publish(store, operation_id, task_id, run_id, outcome=outcome,
                       summary=summary, discard_output=discard_output, completion_record=completion_record, input_results=input_results)
     from . import signals
     from . import main_io
-    delivery = (dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
-                if main_io.enabled(Snapshot(store, result['authority_commit'])) else signals.require_delivery(signals.sync(store, task_id=task_id)))
+    if signals.enabled(authority) and not main_io.enabled(authority):
+        # Legacy signal delivery operates on other refs and needs current main.
+        authority = store.snapshot()
+    if main_io.enabled(authority):
+        delivery = dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
+    else:
+        delivery = signals.require_delivery(signals.sync(store, task_id=task_id, snapshot=authority))
     if outcome:
         from . import maintenance
         maintenance.maintain(store, task_id, run_id)
@@ -670,7 +675,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             if receipt["request_hash"] != digest(request):
                 raise TaskError("Operation ID was already used for another request")
             return dict(receipt["result"], operation_id=operation_id, committed=True,
-                        authority_commit=snapshot.introduced_at(receipt_path))
+                        authority_commit=snapshot.introduced_at(receipt_path)), snapshot
         if operation_path.exists():
             preparation = json.loads(operation_path.read_text())
             if preparation["request_hash"] != digest(request):
@@ -690,7 +695,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 state = json.loads(state_path.read_text())
                 workspace_evidence_id = state.get('workspace_evidence_id')
                 source, touched = source_snapshot(store, task_id, run_id, state, run,
-                                                  include_signals=outcome == 'succeeded')
+                                                  include_signals=outcome == 'succeeded', snapshot=snapshot)
                 if not authority_inbox:
                     previous_work_ref = checkpoint_ref(store, run["work_ref"], source.commit)
             else:
@@ -834,7 +839,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             changes[root(task_id, snapshot) + "/runtime.json"] = encode(runtime)
             changes[run_path(task_id, run_id, snapshot) + "/run.json"] = encode(run)
             return changes, run
-        return store.transact(operation_id, request, apply, accept_push=True, include_commit=True)
+        return store.transact(operation_id, request, apply, accept_push=True, include_commit=True), snapshot
 
 
 def validate_heartbeat(run, state):

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import task_runtime_test as fixtures
 import task_lease_test as shared
-from task_runtime import execution, git_support, interfaces, leases, lifecycle, maintenance, runtime, signals, task_io
+from task_runtime import execution, git_support, interfaces, leases, lifecycle, main_io, maintenance, runtime, signals, task_io
 from task_runtime.store import CONTROL, GitFailure, TaskError, atomic_json, digest
 
 
@@ -80,6 +80,26 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(self.execute(store=self.sb)['steps'], result['steps'])
         with self.assertRaisesRegex(TaskError, 'another request'):
             self.execute(force=True)
+
+    def test_pending_work_check_repairs_a_missing_finish_without_restarting_the_executor(self):
+        self.setup_tasks()
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        push = self.sa.push
+        finish_pushes = []
+        def miss_first_finish(ref, candidate, expected, **kwargs):
+            if ref == self.sa.ref and candidate and self.git(self.a, 'show', '-s', '--format=%s', candidate).startswith('Task operation run-finish '):
+                finish_pushes.append(candidate)
+                if len(finish_pushes) == 1:
+                    return
+            return push(ref, candidate, expected, **kwargs)
+        with patch.object(self.sa, 'push', side_effect=miss_first_finish), patch.object(lifecycle, 'execute', wraps=lifecycle.execute) as launch:
+            result = self.execute()
+        launch.assert_called_once()
+        self.assertEqual(len(finish_pushes), 2)
+        self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
+        self.assertEqual(result['next']['decisions'][0]['reason'], 'inbox_empty')
+        self.assertFalse(result['needs_attention'])
 
     def test_saved_selection_bounds_start_for_a_stable_caller_id_from_another_clone(self):
         self.setup_tasks(); self.send()

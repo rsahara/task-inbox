@@ -237,10 +237,10 @@ def message_id(task_id, signal_id, revision):
     return 'signal-' + digest([task_id, signal_id, revision])[:64]
 
 
-def sync(store, *, task_id=None, participant=None):
+def sync(store, *, task_id=None, participant=None, snapshot=None):
     """Catch up to current main using inbox messages as the only delivery record."""
     from . import task_io
-    snapshot = store.snapshot()
+    snapshot = snapshot or store.snapshot()
     from . import main_io
     if main_io.enabled(snapshot):
         preview, count = delivery_changes(snapshot, task_id=task_id, participant=participant)
