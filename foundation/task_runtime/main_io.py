@@ -278,6 +278,14 @@ def clear_snapshot_pin(store, run):
         git(store.repo, 'update-ref', '-d', ref, run['source_head'])
 
 
+def merge_outputs(store, snapshot, baseline, outputs):
+    merged = {}
+    for path, submitted in outputs.items():
+        expected, current = baseline.entries.get(path), snapshot.entries.get(path)
+        merged[path] = submitted if current == expected else merge_entry(store, path, expected, current, submitted)
+    return merged
+
+
 def merge_entry(store, path, base, current, submitted):
     """Ordinary three-way content reconciliation; never guess through a conflict."""
     from .store import GitFailure

@@ -213,7 +213,7 @@ def confirmed_value(store, task_id, run_id, signal_id):
     return value
 
 
-def publication(snapshot, run, source, touched, operation_id):
+def publication(snapshot, run, source, touched):
     """Validate owned signal updates inside the publication transaction."""
     if not enabled(snapshot):
         return {}
@@ -508,4 +508,5 @@ def finish_changes(store, snapshot, run, outcome, changes, local):
         return {}, 0
     confirmed = local.get('confirmed_signals', {})
     projected = main_io.project_changes(store, snapshot, changes)
+    publication(snapshot, run, projected, changes)
     return delivery_changes(projected, task_id=run['task_id'], run=run, confirmed=confirmed)

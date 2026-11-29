@@ -151,10 +151,8 @@ def check_recovery_outputs(store, snapshot, run, local, prepared, outcome, *, re
             source = main_io.project_changes(store, baseline, changes)
             signals.check_output_evidence(store, run, local, source=source, touched=changes)
     if require_merge:
-        for path, submitted in changes.items():
-            expected, current = baseline.entries.get(path), snapshot.entries.get(path)
-            if current != expected:
-                main_io.merge_entry(store, path, expected, current, submitted)
+        merged = main_io.merge_outputs(store, snapshot, baseline, changes)
+        signals.finish_changes(store, snapshot, run, outcome, merged, prepared['local_confirmation'] if prepared else local)
 
 
 def stopped_result(store, snapshot, task_id, run_id, *, require_merge=False):

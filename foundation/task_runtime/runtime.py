@@ -810,13 +810,12 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                     raise TaskError("Publication crosses the run boundary")
                 if authority_inbox and path.startswith(data_prefix(run, task_id) + 'signals/') and outcome != 'succeeded':
                     continue
-                expected, current, new = baseline.entries.get(path), snapshot.entries.get(path), source.entries.get(path)
-                if current != expected:
-                    if not authority_inbox:
-                        raise TaskError("Output path changed since the source snapshot")
-                    new = main_io.merge_entry(store, path, expected, current, new)
-                changes[path] = new
-                run["artifact_manifest"][path] = new
+                if not authority_inbox and snapshot.entries.get(path) != baseline.entries.get(path):
+                    raise TaskError("Output path changed since the source snapshot")
+                changes[path] = source.entries.get(path)
+            if authority_inbox:
+                changes = main_io.merge_outputs(store, snapshot, baseline, changes)
+            run["artifact_manifest"].update(changes)
             for path, entry in run["artifact_manifest"].items():
                 if path not in changes and snapshot.entries.get(path) != (tuple(entry) if entry else None):
                     # Shared data is covered by its revision; immutable run
@@ -825,11 +824,8 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                         raise TaskError("Previously saved run artifact changed")
             if 'data_revision' in runtime and any(p.startswith(data_prefix(run, task_id)) for p in changes):
                 runtime["data_revision"] += 1
-            if not discard_output and (not authority_inbox or outcome == 'succeeded'):
-                from . import signals
-                signals.publication(snapshot, run, source, preparation["touched"], operation_id)
+            from . import signals
             if authority_inbox:
-                from . import signals
                 notifications, count = signals.finish_changes(store, snapshot, run, outcome, changes,
                     preparation.get('local_confirmation', {}))
                 changes.update(notifications)
@@ -838,6 +834,8 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                     changes.update(finish_inputs(snapshot, run, request, preparation.get('local_confirmation', {})))
                 run['workspace_head'] = preparation.get('workspace_head')
                 run['main_inbox_protocol'] = 1
+            elif not discard_output:
+                signals.publication(snapshot, run, source, preparation["touched"])
             updated = dict(snapshot.entries)
             for path, entry in changes.items():
                 if entry is None:

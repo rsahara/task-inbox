@@ -82,12 +82,12 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         rid = run['run_id']
         state = runtime.local_state(self.sa, 't', rid)
         read_result = execution.stopped_result
-        def finish_during_read(*args):
+        def finish_during_read(*args, **options):
             if not state.exists():
-                return read_result(*args)
+                return read_result(*args, **options)
             runtime.recover(self.sb, 'settle', 't', rid, stopped=True, settled=True, evidence='fixture')
             state.rename(state.with_suffix('.held'))
-            return read_result(*args)
+            return read_result(*args, **options)
         select = execution.select
         def finish_after_selection(*args, **options):
             choice = select(*args, **options)
@@ -142,6 +142,21 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         self.setup_tasks()
         main_io.migrate(self.sa, 'main-inbox', drained=True)
         self.send()
+        self.check_recovery_during_admission(self.sa)
+
+    def test_lease_admission_can_record_a_recovery_choice_without_granting_a_run(self):
+        case = shared.LeaseCase()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        store = case.c.sa
+        case.enable()
+        runtime.edit_task(store, 'interface', 't', 2, interface=declaration())
+        signals.enable(store, 'signals')
+        main_io.migrate(store, 'main-inbox', drained=True)
+        task_io.send(store, 'input', 't', 'one', 'work', {})
+        self.check_recovery_during_admission(store)
+
+    def check_recovery_during_admission(self, store):
         start = runtime.start
         before_finish = 'Interrupted before finish'
         raced = False
@@ -152,16 +167,16 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
                 raced = True
                 with patch.object(runtime, 'publish', side_effect=TaskError(before_finish)), \
                         self.assertRaisesRegex(TaskError, before_finish):
-                    self.execute('original')
+                    self.execute('original', store=store)
             return start(*args, **options)
 
         with patch.object(runtime, 'start', side_effect=stop_before_admission):
-            result = self.execute('retry', force=True)
-        run, = runtime.list_runs(self.sb.snapshot(), 't')
+            result = self.execute('retry', store=store, force=True)
+        run, = runtime.list_runs(store.snapshot(), 't')
         expected_steps = [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')]
         self.assertEqual(result['steps'], expected_steps)
         with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            self.assertEqual(self.execute('retry', force=True)['steps'], expected_steps)
+            self.assertEqual(self.execute('retry', store=store, force=True)['steps'], expected_steps)
 
     def test_executor_finishes_remaining_inputs_when_another_runner_accepted_one(self):
         run = self.stop_before_finish(multi=True)
@@ -386,9 +401,9 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
             choice = select(*args, **kwargs)
             selected = args[1] == 'first' and choice.get('finish_only', False)
             return choice
-        def finish_concurrently(*args):
+        def finish_concurrently(*args, **options):
             nonlocal selected
-            path = stopped_result(*args)
+            path = stopped_result(*args, **options)
             if selected:
                 selected = False
                 self.assertFalse(self.execute('second')['needs_attention'])
@@ -702,6 +717,21 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
             result = execution.execute(self.sa, 'retry', ['t'], 'new-runner', str(self.worker), force=True)
         self.assertEqual(result['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
+
+    def test_recovery_preserves_a_signal_added_by_another_run(self):
+        from task_main_inbox_test import signal
+
+        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}}, multi=True)
+        signals.put(self.sa, 't', run['run_id'], dict(signal('data-a'), task_id='t'))
+        self.start('other', store=self.sb)
+        self.prepare('other', store=self.sb)
+        signals.put(self.sb, 't', 'other', dict(signal('data-b'), task_id='t'))
+        runtime.publish(self.sb, 'finish-other', 't', 'other', outcome='succeeded')
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            result = execution.execute(self.sa, 'retry', ['t'], 'new-runner', str(self.worker), force=True)
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
+        self.assertEqual(set(signals.catalog(self.sb.snapshot(), 't')), {'data-a', 'data-b'})
         self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
 
     def test_full_slots_recover_the_stopped_run_owned_by_the_runner(self):

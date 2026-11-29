@@ -481,10 +481,11 @@ class Store:
                         changes, result = {}, state["retained_result"]
                     else:
                         changes, result = apply(snapshot)
-                        # A receipt-only decision can keep referring to work it
-                        # already selected after the authority branch advances.
-                        if retain_result and not changes and retain_result(result):
-                            state["retained_result"] = result
+                    if retain_result and not changes and retain_result(result):
+                        state["retained_result"] = result
+                        # A receipt-only choice changes no run or lease. The
+                        # selected run's own finish still checks its authority.
+                        guard = None
                     if guard and guard["sample"]:
                         changes[leases.clock_path(guard["policy"])] = encode({
                             key: guard["sample"][key] for key in ("clock_id", "lower_ms", "upper_ms")})
