@@ -347,7 +347,9 @@ def start(store, operation_id, task_id, runner_id, *, run_id=None, machine_id=No
         if record_path in snapshot.entries:
             raise TaskError("Run ID already exists; replay the original operation ID")
         if admission_check is not None:
-            admission_check(snapshot)
+            recovery = admission_check(snapshot)
+            if recovery is not None:
+                return {}, recovery
         config = snapshot.json(CONTROL + "/config.json")
         from . import task_io
         if config.get("migration", {}).get("state") == "staged":
@@ -407,7 +409,8 @@ def start(store, operation_id, task_id, runner_id, *, run_id=None, machine_id=No
         changes.update({root(task_id, snapshot) + "/runtime.json": encode(runtime),
                         record_path: encode(run)})
         return changes, run
-    admitted = store.transact(operation_id, request, apply)
+    admitted = store.transact(operation_id, request, apply,
+                              retain_result=(lambda result: result.get('finish_only')) if admission_check else None)
     store.issued_ids.pop(run_id, None)
     return admitted
 

@@ -162,11 +162,14 @@ def stopped_result(store, snapshot, task_id, run_id):
 def stopped_decision(store, snapshot, task_id, task, active, runner):
     occupied = [slot['run_id'] for slot in active['slots'].values() if slot.get('run_id')]
     full = len(occupied) >= task['execution']['max_runners']
+    if runner:
+        own = [run_id for run_id in occupied if runtime.load_run(snapshot, task_id, run_id)[2]['runner_id'] == runner]
+        if own:
+            occupied = own
+        elif not full:
+            return None
     stopped = None
     for run_id in occupied:
-        # A different runner can use an empty slot independently of this finish.
-        if not full and runner and runtime.load_run(snapshot, task_id, run_id)[2]['runner_id'] != runner:
-            continue
         try:
             if stopped_result(store, snapshot, task_id, run_id):
                 return dict(ready=True, reason='finish_pending', finish_run_id=run_id)
@@ -237,33 +240,43 @@ def raise_for_stopped(decision):
         raise InvalidExecutorResult('Stopped executor result is missing or invalid; the run and its inputs are retained')
 
 
+def finish_selection(task_id, run_id):
+    return dict(task_id=task_id, run_id=run_id, finish_only=True)
+
+
 def select(store, execution_id, index, task_ids, *, condition_adapter, force, used, runner):
     request = dict(kind='execution-select', execution_id=execution_id, index=index)
     selection_id = operation(execution_id, 'select', index)
     snapshot = store.snapshot()
+    task_id = task_ids[0]
+    finish_run_id = None
     # A saved selection already synchronized its inputs. Replaying it must
     # neither admit new notifications nor reclaim a replacement worker.
     if (not (store.local / 'operations' / (selection_id + '.json')).exists()
             and not snapshot.metadata(CONTROL + '/operations/' + selection_id + '.json')):
-        task_id = task_ids[0]
         task, active = runtime.load_task(snapshot, task_id)
-        if not stopped_decision(store, snapshot, task_id, task, active, runner):
+        stopped = stopped_decision(store, snapshot, task_id, task, active, runner)
+        if stopped:
+            finish_run_id = stopped.get('finish_run_id')
+        else:
             signals.sync(store, participant=task_id, snapshot=snapshot)
         if runtime.has_reapable_slots(snapshot, task_id):
             lifecycle.reap(store, task_id, apply=True, observer_profile='stateless')
 
     def apply(snapshot):
+        if finish_run_id:
+            return {}, finish_selection(task_id, finish_run_id)
         decision = plan(store, task_ids, condition_adapter=condition_adapter,
                         force=force, snapshot=snapshot, used=used, runner=runner)
         target = next((d for d in decision['decisions'] if d['ready']), None)
         if not target:
             raise_for_stopped(decision['decisions'][0])
         if target and 'finish_run_id' in target:
-            return {}, dict(plan=decision, task_id=target['task_id'], run_id=target['finish_run_id'], finish_only=True)
+            return {}, finish_selection(target['task_id'], target['finish_run_id'])
         run_id = store.new_id(snapshot.commit, 'execute-', operation_prefix=None) if target else None
         return {}, dict(plan=decision, task_id=target['task_id'] if target else None, run_id=run_id)
 
-    return store.transact(selection_id, request, apply)
+    return store.transact(selection_id, request, apply, retain_result=lambda result: result.get('finish_only'))
 
 
 def finish_arguments(value):
@@ -392,25 +405,22 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
             if task_id is None:
                 reason = 'no_ready_task'
                 break
-            finish_id = 'finish-' + run_id
-            if choice.get('finish_only'):
-                authority = store.snapshot()
-                current = runtime.load_run(authority, task_id, run_id)[2]
-            else:
-                authority = None
+            if not choice.get('finish_only'):
                 issued_at = choice['plan']['commit']
                 start_id = 'start-' + run_id
                 store.remember_allocation(run_id, issued_at, operation_prefix='start-')
                 lifetime.callback(store.issued_ids.pop, run_id, None)
-                store.bind_new_operation(finish_id, issued_at)
+                store.bind_new_operation('finish-' + run_id, issued_at)
 
                 def recheck(snapshot):
                     decision = plan(store, [task_id], condition_adapter=checker,
                                     force=force and index == 0 and task_id == task_ids[0],
                                     used=used, snapshot=snapshot, runner=runner)['decisions'][0]
                     raise_for_stopped(decision)
-                    if not decision['ready'] or decision.get('finish_run_id'):
+                    if not decision['ready']:
                         raise TaskError('Execution admission changed: ' + decision['reason'])
+                    if decision.get('finish_run_id'):
+                        return finish_selection(task_id, decision['finish_run_id'])
 
                 try:
                     admitted = runtime.start(store, start_id, task_id, runner, run_id=run_id,
@@ -427,11 +437,17 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                         raise
                     reason = 'busy'
                     break
-                # start releases its issuance bound. The selected run may already be retired.
-                store.issued_ids[run_id] = issued_at
-                current = runtime.load_run(store.snapshot(), task_id, run_id)[2]
-                if (current['generation'], current['runner_id']) != (admitted['generation'], admitted['runner_id']):
-                    raise TaskError('Run ownership differs from the saved execution admission')
+                if admitted.get('finish_only'):
+                    choice = admitted
+                    run_id = choice['run_id']
+                else:
+                    # start releases its issuance bound. The selected run may already be retired.
+                    store.issued_ids[run_id] = issued_at
+            authority = store.snapshot()
+            current = runtime.load_run(authority, task_id, run_id)[2]
+            if not choice.get('finish_only') and (current['generation'], current['runner_id']) != (
+                    admitted['generation'], admitted['runner_id']):
+                raise TaskError('Run ownership differs from the saved execution admission')
             if current['status'] != 'running':
                 if current['status'] in ('succeeded', 'failed', 'cancelled'):
                     maintenance.maintain(store, task_id, run_id)

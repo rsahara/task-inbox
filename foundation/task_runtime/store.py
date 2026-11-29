@@ -389,7 +389,7 @@ class Store:
         return self.transport.push(ref, candidate, expected)
 
     def transact(self, operation_id, request, apply, *, initialize=False, attempt_ref=None, retry_unconfirmed=False,
-                 accept_push=False, include_commit=False, with_snapshot=False):
+                 accept_push=False, include_commit=False, with_snapshot=False, retain_result=None):
         from . import leases
         from .transport import TransportError
         identity(operation_id, "operation ID")
@@ -477,7 +477,14 @@ class Store:
                 else:
                     guard = leases.guard(self, snapshot, request)
                     snapshot.lease_guard = guard
-                    changes, result = apply(snapshot)
+                    if retain_result and "retained_result" in state:
+                        changes, result = {}, state["retained_result"]
+                    else:
+                        changes, result = apply(snapshot)
+                        # A receipt-only decision can keep referring to work it
+                        # already selected after the authority branch advances.
+                        if retain_result and not changes and retain_result(result):
+                            state["retained_result"] = result
                     if guard and guard["sample"]:
                         changes[leases.clock_path(guard["policy"])] = encode({
                             key: guard["sample"][key] for key in ("clock_id", "lower_ms", "upper_ms")})

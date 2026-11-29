@@ -10,7 +10,7 @@ from unittest.mock import patch
 import task_runtime_test as fixtures
 import task_lease_test as shared
 from task_runtime import execution, git_support, interfaces, leases, lifecycle, main_io, maintenance, runtime, signals, task_io
-from task_runtime.store import CONTROL, GitFailure, TaskError, atomic_json, digest
+from task_runtime.store import CONTROL, GitFailure, Snapshot, TaskError, atomic_json, digest
 
 
 def declaration(readiness='inbox', inbox=None, reads=None):
@@ -113,6 +113,55 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         expected = [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')]
         self.assertEqual(original['steps'], expected)
         self.assertEqual([result['steps'] for result in concurrent], [expected])
+
+    def test_recovery_selection_keeps_the_run_when_another_caller_finishes_first(self):
+        run = self.stop_before_finish()
+        expected_steps = [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')]
+        selection_id = execution.operation('retry', 'select', 0)
+        receipt_path = f'{CONTROL}/operations/{selection_id}.json'
+        push = self.sa.push
+        raced = False
+
+        def finish_before_selection(ref, candidate, expected, **options):
+            nonlocal raced
+            if not raced and ref == self.sa.ref and receipt_path in Snapshot(self.sa, candidate).entries:
+                raced = True
+                self.assertEqual(self.execute('winner')['steps'], expected_steps)
+                raise KeyboardInterrupt
+            return push(ref, candidate, expected, **options)
+
+        with patch.object(self.sa, 'push', side_effect=finish_before_selection), patch.object(
+                lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            with self.assertRaises(KeyboardInterrupt):
+                self.execute('retry', force=True)
+            self.assertEqual(self.execute('retry', force=True)['steps'], expected_steps)
+        self.assertTrue(raced)
+        self.assertEqual(self.execute('retry', force=True)['steps'], expected_steps)
+
+    def test_admission_can_finish_a_run_that_stopped_after_selection(self):
+        self.setup_tasks()
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        start = runtime.start
+        before_finish = 'Interrupted before finish'
+        raced = False
+
+        def stop_before_admission(*args, **options):
+            nonlocal raced
+            if not raced:
+                raced = True
+                with patch.object(runtime, 'publish', side_effect=TaskError(before_finish)), \
+                        self.assertRaisesRegex(TaskError, before_finish):
+                    self.execute('original')
+            return start(*args, **options)
+
+        with patch.object(runtime, 'start', side_effect=stop_before_admission):
+            result = self.execute('retry', force=True)
+        run, = runtime.list_runs(self.sb.snapshot(), 't')
+        expected_steps = [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')]
+        self.assertEqual(result['steps'], expected_steps)
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            self.assertEqual(self.execute('retry', force=True)['steps'], expected_steps)
 
     def test_executor_finishes_remaining_inputs_when_another_runner_accepted_one(self):
         run = self.stop_before_finish(multi=True)
@@ -647,6 +696,26 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         self.assertEqual(second['steps'][0]['outcome'], 'succeeded')
         self.assertNotEqual(second['steps'][0]['run_id'], original)
         self.assertEqual(runtime.load_run(self.sb.snapshot(), 't', original)[2]['status'], 'running')
+
+    def test_full_slots_recover_the_stopped_run_owned_by_the_runner(self):
+        first = self.stop_before_finish(multi=True)
+        self.script("""import json, sys
+from pathlib import Path
+context = json.loads(Path(sys.argv[1]).read_text())
+run = context['run']
+result = {key: run[key] for key in ('task_id', 'run_id', 'generation')}
+result.update(protocol=context['protocol'], outcome='failed', summary='could not complete')
+Path(context['result_path']).write_text(json.dumps(result))
+""")
+        with patch.object(runtime, 'publish', side_effect=TaskError('before finish')), self.assertRaisesRegex(
+                TaskError, 'before finish'):
+            execution.execute(self.sa, 'second', ['t'], 'second-runner', str(self.worker), force=True)
+        runs = runtime.list_runs(self.sb.snapshot(), 't')
+        second, = [run for run in runs if run['runner_id'] == 'second-runner']
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            result = execution.execute(self.sa, 'retry', ['t'], 'second-runner', str(self.worker), force=True)
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=second['run_id'], outcome='failed')])
+        self.assertEqual(runtime.load_run(self.sb.snapshot(), 't', first['run_id'])[2]['status'], 'running')
 
     def test_conflicting_original_finish_leaves_the_free_slot_for_another_runner(self):
         self.add(max_runners=2, interface=declaration('manual'))

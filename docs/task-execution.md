@@ -221,7 +221,11 @@ are reconciled, and it is never relaunched. A surviving local
 `exited` execution marker and bound result can finish a save interrupted after
 worker exit. On the owning checkout, a fresh invocation also recognizes that
 stopped executor in the occupied slot and completes its original result. A
-read-only check reports it as `finish_pending`. A bound nonzero exit or interruption
+read-only check reports it as `finish_pending`. When the caller's runner already
+owns a slot, recovery selects that run. The invocation keeps its recovery choice
+if another caller finishes it first, and returns the recorded outcome. If a
+stopped run first becomes recoverable during the admission check, the invocation
+saves that choice before finishing it. A bound nonzero exit or interruption
 is reported as `executor_failed_or_interrupted` on this checkout when it blocks
 admission, including for a fresh execution ID. A finish candidate still goes through normal publication
 validation and ownership checks before it is saved. A running/ambiguous launch or loss of local execution
