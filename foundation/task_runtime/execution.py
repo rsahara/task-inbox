@@ -132,17 +132,10 @@ def stopped_result(store, snapshot, task_id, run_id):
         try:
             completion.finish(dict(run), value['outcome'], value.get('completion'))
             original = store.local / 'publications' / ('finish-' + run_id + '.json')
-            evidence = local
-            if original.is_file():
-                prepared = json.loads(original.read_text())
-                request = runtime.publication_request(task_id, run_id, **finish_arguments(value))
-                if prepared['request_hash'] != digest(request):
-                    raise InvalidExecutorResult('Restore the original result for the prepared finish')
-                evidence = prepared.get('local_confirmation', {})
-            if value['outcome'] == 'succeeded' and main_io.enabled(snapshot):
-                definition = Snapshot(store, run['definition_commit'])
-                task = runtime.load_task(definition, task_id)[0]
-                interfaces.require_outputs(task, evidence)
+            request = runtime.publication_request(task_id, run_id, **finish_arguments(value))
+            prepared = runtime.prepared_publication(store, original, request, snapshot)
+            if prepared is None and value['outcome'] == 'succeeded' and main_io.enabled(snapshot):
+                signals.check_output_evidence(store, run, local, workspace=workspace)
             if value.get('input_results') is not None:
                 if not main_io.enabled(snapshot):
                     raise TaskError('Bundled input results require main inbox storage')

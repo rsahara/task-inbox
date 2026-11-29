@@ -251,7 +251,9 @@ def preserved_files(work):
 
 def clear_snapshot_pin(store, run):
     ref = 'refs/task-runtime-snapshots/' + store.local.name + '/' + identity(run['task_id']) + '/' + identity(run['run_id'])
-    if git(store.repo, 'show-ref', '--verify', '--quiet', ref, predicate=True):
+    # A different local candidate can still hold unpublished output. Leave its
+    # own pin reachable while collecting the confirmed terminal run normally.
+    if git(store.repo, 'for-each-ref', '--format=%(objectname)', ref) == run['source_head']:
         git(store.repo, 'update-ref', '-d', ref, run['source_head'])
 
 

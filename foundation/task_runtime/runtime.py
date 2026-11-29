@@ -660,6 +660,28 @@ def publication_request(task_id, run_id, *, outcome=None, summary="", discard_ou
     return request
 
 
+def prepared_publication(store, operation_path, request, snapshot):
+    if not operation_path.is_file():
+        return None
+    saved = json.loads(operation_path.read_text())
+    if saved['request_hash'] != digest(request):
+        raise TaskError('Operation ID was already used for another publication')
+    from . import main_io, signals
+    if request.get('outcome') == 'succeeded' and main_io.enabled(snapshot):
+        run = load_run(snapshot, request['task_id'], request['run_id'])[2]
+        source = Snapshot(store, saved['source_head'])
+        try:
+            signals.check_output_evidence(store, run, saved.get('local_confirmation', {}),
+                                          source=source, touched=saved['touched'])
+        except (TaskError, ValueError):
+            # Older versions froze invalid output before creating a push candidate.
+            # The operation journal is written before any authority push.
+            if (store.local / 'operations' / operation_path.name).exists():
+                raise
+            return None
+    return saved
+
+
 def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", discard_output=False, completion_record=None, input_results=None):
     request = publication_request(task_id, run_id, outcome=outcome, summary=summary, discard_output=discard_output,
                                   completion_record=completion_record, input_results=input_results)
@@ -680,12 +702,11 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 raise TaskError("Operation ID was already used for another request")
             return dict(receipt["result"], operation_id=operation_id, committed=True,
                         authority_commit=snapshot.introduced_at(receipt_path)), snapshot
-        if operation_path.exists():
-            preparation = json.loads(operation_path.read_text())
-            if preparation["request_hash"] != digest(request):
-                raise TaskError("Operation ID was already used for another publication")
+        preparation = prepared_publication(store, operation_path, request, snapshot)
+        if preparation is not None:
             if preparation["has_checkpoint"]:
                 store.fetch(preparation["work_ref"])
+            source = Snapshot(store, preparation["source_head"])
         else:
             run = check(store, task_id, run_id, snapshot=snapshot)
             previous_work_ref = None
@@ -698,13 +719,12 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                     main_io.complete_changes(snapshot, task_id, run, input_results)
             if state_path.exists() and not discard_output:
                 state = json.loads(state_path.read_text())
-                if authority_inbox and outcome == 'succeeded':
-                    from . import interfaces
-                    definition = Snapshot(store, run['definition_commit'])
-                    interfaces.require_outputs(load_task(definition, task_id)[0], state)
                 workspace_evidence_id = state.get('workspace_evidence_id')
                 source, touched = source_snapshot(store, task_id, run_id, state, run,
                                                   include_signals=outcome == 'succeeded', snapshot=snapshot)
+                if authority_inbox and outcome == 'succeeded':
+                    from . import signals
+                    signals.check_output_evidence(store, run, state, source=source, touched=touched)
                 if not authority_inbox:
                     previous_work_ref = checkpoint_ref(store, run["work_ref"], source.commit)
             else:
@@ -739,7 +759,6 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 if 'cleanup' in preparation:
                     preparation['cleanup']['work_head'] = store.remote_tip(run['work_ref'])
             atomic_json(operation_path, preparation)
-        source = Snapshot(store, preparation["source_head"])
         if authority_inbox:
             previous_run = dict(load_run(snapshot, task_id, run_id)[2],
                                 source_head=preparation['previous_source'])
@@ -778,7 +797,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 signals.publication(snapshot, run, source, preparation["touched"], operation_id)
             if authority_inbox:
                 from . import signals
-                notifications, count = signals.finish_changes(store, snapshot, source, run, outcome, changes,
+                notifications, count = signals.finish_changes(store, snapshot, run, outcome, changes,
                     preparation.get('local_confirmation', {}))
                 changes.update(notifications)
                 run['notifications_saved'] = count

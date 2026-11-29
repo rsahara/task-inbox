@@ -99,8 +99,9 @@ conflicting output. Use `--check --runner <id>` to see readiness for that runner
 Other selected tasks are still evaluated. Executing that task reports a command error (exit
 status 1) and keeps its inputs and slot. Once the original evidence is restored,
 the same execution ID can retry the selection. Required output signal confirmations
-are checked against the run's pinned task definition before accepting a
-successful terminal result. Bundled input IDs and results must also be valid before
+and their contents are checked against the run's pinned task definition and the
+submitted signal values before the runtime prepares a successful finish. Restoring
+the confirmed file lets the stopped run finish without launching a new worker. Bundled input IDs and results must also be valid before
 the runtime freezes the finish request. An invalid first result can be corrected.
 Once a finish candidate exists, recovery requires the result bound to that candidate.
 A surviving exit marker with

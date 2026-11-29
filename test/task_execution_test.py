@@ -614,6 +614,53 @@ Path(context['result_path']).write_text(json.dumps(result))
             done = self.execute('fresh')
         self.assertEqual(done['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
 
+    def test_corrected_signal_reopens_a_finish_that_was_never_sent(self):
+        from task_main_inbox_test import interface, signal
+
+        self.add('t', interface=interface(required=True))
+        signals.enable(self.sa, 'signals')
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        self.script("""import json, sys
+from pathlib import Path
+context = json.loads(Path(sys.argv[1]).read_text())
+result = {key: context['run'][key] for key in ('task_id', 'run_id', 'generation')}
+result.update(protocol=context['protocol'], outcome='succeeded', summary='done',
+              input_results={'one': {'status': 'succeeded'}})
+Path(context['result_path']).write_text(json.dumps(result))
+""")
+        with patch.object(runtime, 'publish', side_effect=TaskError('stopped before finish')), self.assertRaises(TaskError):
+            self.execute('original')
+        run, = runtime.list_runs(self.sa.snapshot(), 't')
+        rid = run['run_id']
+        op = 'finish-' + rid
+        state = json.loads(runtime.local_state(self.sa, 't', rid).read_text())
+        work = Path(state['path'])
+        args = execution.finish_arguments(execution.worker_result(work.parent / 'result.json', run))
+        output = dict(signal(), task_id='t')
+        target = work / signals.put(self.sa, 't', rid, output)['path']
+        target.write_text(json.dumps(dict(signal(value=2), task_id='t')))
+        saved = self.sa.local / 'publications' / (op + '.json')
+        journal = self.sa.local / 'operations' / (op + '.json')
+
+        self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'invalid_executor_result')
+        with self.assertRaisesRegex(TaskError, 'Confirmed signal changed'):
+            runtime.publish(self.sa, op, 't', rid, **args)
+        self.assertFalse(saved.exists())
+        self.assertFalse(journal.exists())
+        # Old versions could save this invalid preparation before a push candidate existed.
+        with patch.object(signals, 'check_output_evidence'), patch.object(self.sa, 'transact', side_effect=OSError), self.assertRaises(OSError):
+            runtime.publish(self.sa, op, 't', rid, **args)
+        self.assertTrue(saved.exists())
+        self.assertFalse(journal.exists())
+        target.unlink()
+        signals.put(self.sa, 't', rid, output)
+        self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'finish_pending')
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            done = self.execute('fresh')
+        self.assertEqual(done['steps'], [dict(task_id='t', run_id=rid, outcome='succeeded')])
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
+
     def test_successful_process_without_bound_result_cannot_finish(self):
         self.setup_tasks(); self.send(); self.script('pass\n')
         with self.assertRaisesRegex(TaskError, 'result file'):

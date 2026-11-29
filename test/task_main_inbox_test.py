@@ -50,6 +50,28 @@ class MainInboxTest(RuntimeCase):
         runtime.publish(self.sa, 'first', 'source', 'one')
         self.assertEqual(self.sb.snapshot().read(path), b'original')
 
+    def test_replayed_finish_collects_the_run_and_preserves_a_different_local_snapshot(self):
+        work = self.run_source('one', [])
+        path = 'tasks/source/data/report.txt'
+        self.output(work, path, b'original')
+        with patch.object(self.sa, 'push', return_value=None):
+            self.finish('one')
+        self.output(work, path, b'unpublished')
+        with patch.object(self.sa, 'push', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            runtime.publish(self.sa, 'other', 'source', 'one')
+        self.output(work, path, b'original')
+        git(self.a, 'prune', '--expire=now')
+        self.finish('one')
+        snapshot = self.sb.snapshot()
+        self.assertEqual(snapshot.read(path), b'original')
+        self.assertIsNone(runtime.load_task(snapshot, 'source')[1]['slots']['1']['run_id'])
+        record = runtime.run_path('source', 'one', snapshot) + '/run.json'
+        self.assertNotIn(record, snapshot.entries)
+        self.assertFalse(work.exists())
+        self.assertFalse(runtime.local_state(self.sa, 'source', 'one').exists())
+        ref = 'refs/task-runtime-snapshots/' + self.sa.local.name + '/source/one'
+        self.assertEqual(git(self.a, 'show', ref + ':' + path), 'unpublished')
+
     def test_forward_is_one_push_and_missing_update_leaves_the_source_retryable(self):
         task_io.send(self.sa, 'send', 'source', 'input', 'work', {})
         self.run_source('one', [])

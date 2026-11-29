@@ -57,14 +57,19 @@ def path(snapshot, task_id):
 
 def catalog(snapshot, task_id, *, include_ended=True):
     prefix = path(snapshot, task_id)
+    names = sorted(p for p in snapshot.entries if p.startswith(prefix) and p.endswith('.json'))
+    return _catalog(task_id, ((name, snapshot.read(name)) for name in names), include_ended)
+
+
+def _catalog(task_id, files, include_ended=True):
     result = {}
-    for name in sorted(p for p in snapshot.entries if p.startswith(prefix) and p.endswith('.json')):
-        value = validate(snapshot.json(name), task_id)
+    for name, data in files:
+        value = validate(json.loads(data), task_id)
         if value['id'] in result:
             raise TaskError('Duplicate signal ID')
         if not include_ended and value['status'] != 'active':
             continue
-        result[value['id']] = dict(value=value, path=name, sha256=hashlib.sha256(snapshot.read(name)).hexdigest())
+        result[value['id']] = dict(value=value, path=name, sha256=hashlib.sha256(data).hexdigest())
     return result
 
 
@@ -465,31 +470,54 @@ def delivery_changes(snapshot, *, task_id=None, participant=None, run=None, conf
     return changes, count
 
 
-def finish_changes(store, snapshot, source, run, outcome, changes, local):
-    """Validate required outputs and atomically publish only successful signals."""
+def check_output_evidence(store, run, local, *, source=None, workspace=None, touched=()):
+    """Check the confirmed bytes before a finish can bind its source."""
     from . import interfaces
     from .store import Snapshot
+    task_id = run['task_id']
     definition = Snapshot(store, run['definition_commit'])
-    task = runtime.load_task(definition, run['task_id'])[0]
-    prefix = path(snapshot, run['task_id'])
-    confirmed = local.get('confirmed_signals', {})
-    if outcome != 'succeeded':
-        for name in list(changes):
-            if name.startswith(prefix):
-                del changes[name]
-        return {}, 0
-    values = catalog(source, run['task_id'])
+    task = runtime.load_task(definition, task_id)[0]
     interfaces.require_outputs(task, local)
+    confirmed = local.get('confirmed_signals', {})
+    prefix = runtime.data_prefix(run, task_id) + 'signals/'
+    if source is not None:
+        values = catalog(source, task_id)
+    elif confirmed:
+        folder = workspace / prefix
+        if any(p.is_symlink() for p in (folder, *folder.parents) if p == workspace or workspace in p.parents):
+            raise TaskError('Signal path cannot follow symlinks')
+        def files():
+            for entry in folder.rglob('*.json'):
+                if entry.is_symlink() or not entry.is_file():
+                    raise TaskError('Signal must be a regular file')
+                yield str(entry.relative_to(workspace)), entry.read_bytes()
+        values = _catalog(task_id, files())
+    else:
+        return
     for sid, fingerprint in confirmed.items():
         value = values.get(sid, {}).get('value')
         if value is None or digest(value) != fingerprint:
             raise TaskError('Confirmed signal changed after submission')
         interfaces.output(task, value)
-    for name in changes:
+    for name in touched:
         if name.startswith(prefix):
             value = source.json(name)
+            if value is None and name.endswith('.json'):
+                raise TaskError('Retain ended signal records; physical deletion is unsupported')
             if value is not None and value['id'] not in confirmed:
                 raise TaskError('Publish signals through signal put to confirm this run')
+
+
+def finish_changes(store, snapshot, run, outcome, changes, local):
+    """Atomically deliver the confirmed signals of a successful finish."""
+    from .store import Snapshot
+    if outcome != 'succeeded':
+        prefix = path(snapshot, run['task_id'])
+        for name in list(changes):
+            if name.startswith(prefix):
+                del changes[name]
+        return {}, 0
+    confirmed = local.get('confirmed_signals', {})
     projected = Snapshot(store, snapshot.commit)
     projected.entries = dict(snapshot.entries)
     for name, entry in changes.items():
