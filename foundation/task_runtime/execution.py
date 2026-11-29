@@ -222,13 +222,16 @@ def select(store, execution_id, index, task_ids, *, condition_adapter, force, us
     request = dict(kind='execution-select', execution_id=execution_id, index=index)
     selection_id = operation(execution_id, 'select', index)
     snapshot = store.snapshot()
-    # Match normal run-start's configured lease recovery before a new selection.
-    # Historical/ambiguous selection replays must not revoke a replacement run.
-    if not (store.local / 'operations' / (selection_id + '.json')).exists():
-        active = [task_id for task_id in task_ids if runtime.has_reapable_slots(snapshot, task_id)]
-        if active and not snapshot.metadata(CONTROL + '/operations/' + selection_id + '.json'):
-            for task_id in active:
-                lifecycle.reap(store, task_id, apply=True, observer_profile='stateless')
+    # A saved selection already synchronized its inputs. Replaying it must
+    # neither admit new notifications nor reclaim a replacement worker.
+    if (not (store.local / 'operations' / (selection_id + '.json')).exists()
+            and not snapshot.metadata(CONTROL + '/operations/' + selection_id + '.json')):
+        task_id = task_ids[0]
+        task, active = runtime.load_task(snapshot, task_id)
+        if not stopped_decision(store, snapshot, task_id, task, active, runner):
+            signals.sync(store, participant=task_id, snapshot=snapshot)
+        if runtime.has_reapable_slots(snapshot, task_id):
+            lifecycle.reap(store, task_id, apply=True, observer_profile='stateless')
 
     def apply(snapshot):
         decision = plan(store, task_ids, condition_adapter=condition_adapter,
@@ -295,16 +298,9 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
     steps, used = [], []
     saved = None
     reason, attention = 'limit_reached', False
+    delivery = dict(delivered=0, blocked=[], needs_attention=False)
     with store.lock(store.local / ('execute-' + digest(execution_id) + '.lock')), ExitStack() as lifetime:
         for index in range(limit):
-            participant = task_ids[0]
-            snapshot = store.snapshot()
-            task, active = runtime.load_task(snapshot, participant)
-            if stopped_decision(store, snapshot, participant, task, active, runner):
-                # Complete the original inputs before admitting newly arrived notices.
-                delivery = dict(delivered=0, blocked=[], needs_attention=False)
-            else:
-                delivery = signals.sync(store, participant=participant, snapshot=snapshot)
             try:
                 choice = select(store, execution_id, index, task_ids, condition_adapter=checker,
                                 force=force and index == 0, used=used, runner=runner)
@@ -401,7 +397,7 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
         try:
             snapshot = store.snapshot()
             try:
-                delivery = signals.sync(store, participant=participant, snapshot=snapshot)
+                delivery = signals.sync(store, participant=task_ids[0], snapshot=snapshot)
                 if delivery.get('authority_commit'):
                     snapshot = Snapshot(store, delivery['authority_commit'])
             finally:

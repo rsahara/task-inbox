@@ -122,7 +122,8 @@ The caller can use the returned `next` plan and `pending_tasks` to choose a late
 trigger or schedule. Each task has its own run, workspace, heartbeat, execution
 claim and completion. Delivery never starts downstream work.
 
-An invocation synchronizes notifications involving the selected task. On the
+A new selection synchronizes notifications involving the selected task. A saved
+selection resumes its original work even if a later notice cannot be delivered. On the
 owning checkout it handles a stopped executor before synchronizing new input.
 The original finish still validates and saves its own outgoing notifications.
 The entrypoint scans pending work after a successful finish. When this scan

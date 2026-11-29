@@ -327,7 +327,10 @@ def start(store, operation_id, task_id, runner_id, *, run_id=None, machine_id=No
         from . import completion
         request['completion_contract'] = completion.contract(completion_contract)
     from . import maintenance, signals
-    signals.startup_sync(store, task_id)
+    # The execute entrypoint synchronized notifications when it selected this
+    # work. A replay of that selection must keep its original admission.
+    if admission_check is None:
+        signals.startup_sync(store, task_id)
     maintenance.maintain(store, task_id)
     # A normal scheduled admission can reclaim eligible expired leases from
     # remote state alone. A replay only reads its historical receipt: it must

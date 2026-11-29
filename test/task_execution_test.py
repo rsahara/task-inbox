@@ -389,7 +389,11 @@ class ExecutionTest(fixtures.RuntimeCase):
         with self.assertRaises(task_io.MessageConflict):
             signals.sync(self.sb)
         with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            with patch.object(runtime, 'publish', side_effect=TaskError('reached original finish')):
+                with self.assertRaisesRegex(TaskError, 'reached original finish'):
+                    self.execute('original')
             result = self.execute('resume')
+            self.assertEqual(self.execute('original')['steps'], result['steps'])
         self.assertEqual(result['steps'], [dict(task_id='t', run_id=original, outcome='succeeded')])
         self.assertTrue(result['next']['pending'])
         for consumer in ('other', 't'):
