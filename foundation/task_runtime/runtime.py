@@ -685,6 +685,10 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 completion.finish(run, outcome, completion_record)
             if state_path.exists() and not discard_output:
                 state = json.loads(state_path.read_text())
+                if authority_inbox and outcome == 'succeeded':
+                    from . import interfaces
+                    definition = Snapshot(store, run['definition_commit'])
+                    interfaces.require_outputs(load_task(definition, task_id)[0], state)
                 workspace_evidence_id = state.get('workspace_evidence_id')
                 source, touched = source_snapshot(store, task_id, run_id, state, run,
                                                   include_signals=outcome == 'succeeded', snapshot=snapshot)

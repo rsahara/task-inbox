@@ -469,7 +469,6 @@ def finish_changes(store, snapshot, source, run, outcome, changes, local):
     from .store import Snapshot
     definition = Snapshot(store, run['definition_commit'])
     task = runtime.load_task(definition, run['task_id'])[0]
-    interface = interfaces.declaration(task)
     prefix = path(snapshot, run['task_id'])
     confirmed = local.get('confirmed_signals', {})
     if outcome != 'succeeded':
@@ -478,10 +477,7 @@ def finish_changes(store, snapshot, source, run, outcome, changes, local):
                 del changes[name]
         return {}, 0
     values = catalog(source, run['task_id'])
-    if interface['schema_version'] == 2:
-        for output in interface['signals']['writes']:
-            if output.get('required') and output['id'] not in confirmed:
-                raise TaskError('Required output signal was not confirmed by this run')
+    interfaces.require_outputs(task, local)
     for sid, fingerprint in confirmed.items():
         value = values.get(sid, {}).get('value')
         if value is None or digest(value) != fingerprint:

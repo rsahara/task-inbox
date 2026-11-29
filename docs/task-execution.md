@@ -95,7 +95,9 @@ to be read-only. A stopped executor with missing or invalid terminal evidence
 is reported as ineligible with reason `invalid_executor_result`. Other selected
 tasks are still evaluated. Executing that task reports a command error (exit
 status 1) and keeps its inputs and slot. Once the original evidence is restored,
-the same execution ID can retry the selection. A surviving exit marker with
+the same execution ID can retry the selection. Required output signal confirmations
+are checked against the run's pinned task definition before accepting a
+successful terminal result. A surviving exit marker with
 missing workspace state also leaves the selection open for repair.
 
 Normal execution synchronizes signals, selects the first eligible task, persists
@@ -114,7 +116,12 @@ The caller can use the returned `next` plan and `pending_tasks` to choose a late
 trigger or schedule. Each task has its own run, workspace, heartbeat, execution
 claim and completion. Delivery never starts downstream work.
 
-The entrypoint rechecks pending inputs after releasing the last slot. Requests
+The entrypoint scans pending work after a successful finish. It accepts the push
+response and sends a missing finish on the next invocation that finds the original
+run still occupying its slot. This scan can return `finish_pending` for that next
+invocation. If the follow-up scan cannot complete, the completed step
+keeps its outcome and `next.pending` is true. Retry planning before treating an
+empty list of pending tasks as idle in this case. Requests
 arriving after that read stay durable for the next caller invocation. A scheduler
 must independently inspect pending work: a lost startup hint cannot lose or
 acknowledge the saved request. Git push and `GITHUB_TOKEN` event suppression are
@@ -197,7 +204,10 @@ are reconciled, and it is never relaunched. A surviving local
 `exited` execution marker and bound result can finish a save interrupted after
 worker exit. On the owning checkout, a fresh invocation also recognizes that
 stopped executor in the occupied slot and completes its original result. A
-read-only check reports it as `finish_pending`. A running/ambiguous launch, a nonzero exit or loss of local execution
+read-only check reports it as `finish_pending`. A bound nonzero exit or interruption
+is reported as `executor_failed_or_interrupted` on this checkout, including for
+a fresh execution ID. A finish candidate still goes through normal publication
+validation and ownership checks before it is saved. A running/ambiguous launch or loss of local execution
 evidence preserves ownership and returns `needs_attention`; a second clone must
 not infer that the old executor stopped. Use existing `run observe`, reports,
 confirmed-stop recovery and business receipt reconciliation. A failure saving

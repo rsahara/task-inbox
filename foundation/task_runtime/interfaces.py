@@ -63,6 +63,16 @@ def matches(value, selector):
     return all(value.get(key) == expected for key, expected in selector.items())
 
 
+def require_outputs(task, local):
+    contract = declaration(task)
+    confirmed = local.get('confirmed_signals', {}) if isinstance(local, dict) else None
+    if not isinstance(confirmed, dict):
+        raise TaskError('Invalid signal confirmation record')
+    if contract['schema_version'] == 2 and any(
+            out.get('required') and out['id'] not in confirmed for out in contract['signals']['writes']):
+        raise TaskError('Required output signal was not confirmed by this run')
+
+
 def output(task, value):
     """Return the declared output contract; legacy v1 writes remain descriptive."""
     interface = declaration(task)

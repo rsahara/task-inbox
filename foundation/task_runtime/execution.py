@@ -1,6 +1,5 @@
 """Caller-owned execution entrypoint; tasks describe work, never their executor."""
 from contextlib import ExitStack
-from functools import partial
 import hashlib
 import json
 import os
@@ -8,7 +7,7 @@ from pathlib import Path
 import subprocess
 
 from . import completion, interfaces, layout, lifecycle, main_io, maintenance, runtime, signals, task_io
-from .store import CONTROL, TaskError, atomic_json, digest, encode, git_support, identity
+from .store import CONTROL, GitFailure, Snapshot, TaskError, atomic_json, digest, encode, git_support, identity
 
 PROTOCOL = 'task-inbox-execution/v1'
 
@@ -91,6 +90,10 @@ class InvalidExecutorResult(TaskError):
     """The stopped executor did not leave a usable terminal result."""
 
 
+class StoppedExecutor(TaskError):
+    """A bound executor stopped without a successful process exit."""
+
+
 def stopped_result(store, snapshot, task_id, run_id):
     """Find the owning executor's result without launching another worker."""
     state = runtime.local_state(store, task_id, run_id)
@@ -101,7 +104,7 @@ def stopped_result(store, snapshot, task_id, run_id):
         record = json.loads(marker.read_text())
         if not isinstance(record, dict):
             raise InvalidExecutorResult('Invalid original executor state')
-        if record.get('phase') != 'exited' or record.get('exit_code') != 0:
+        if record.get('phase') not in ('exited', 'interrupted'):
             return None
         local = json.loads(state.read_text())
     except (OSError, ValueError, RecursionError):
@@ -117,14 +120,24 @@ def stopped_result(store, snapshot, task_id, run_id):
     if (run['status'] == 'running' and record.get('run_id') == run_id
             and record.get('generation') == local.get('generation') == run['generation']
             and claim.get('launch_id') and claim['launch_id'] == record.get('launch_id')):
+        if record['phase'] == 'exited' and type(record.get('exit_code')) is not int:
+            raise InvalidExecutorResult('Invalid original executor exit code')
+        if record['phase'] == 'interrupted' or record['exit_code'] != 0:
+            raise StoppedExecutor('Original executor failed or was interrupted')
         value = worker_result(result, run)
         try:
             completion.finish(dict(run), value['outcome'], value.get('completion'))
+            if value['outcome'] == 'succeeded' and main_io.enabled(snapshot):
+                original = store.local / 'publications' / ('finish-' + run_id + '.json')
+                evidence = json.loads(original.read_text())['local_confirmation'] if original.is_file() else local
+                definition = Snapshot(store, run['definition_commit'])
+                task = runtime.load_task(definition, task_id)[0]
+                interfaces.require_outputs(task, evidence)
             if value.get('input_results') is not None:
                 if not main_io.enabled(snapshot):
                     raise TaskError('Bundled input results require main inbox storage')
                 main_io.complete_changes(snapshot, task_id, run, value['input_results'])
-        except TaskError as error:
+        except (TaskError, OSError, KeyError, TypeError, ValueError, RecursionError) as error:
             raise InvalidExecutorResult(str(error)) from error
         return result
     return None
@@ -144,6 +157,9 @@ def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None,
                 continue
             try:
                 result = stopped_result(store, snapshot, task_id, slot['run_id'])
+            except StoppedExecutor:
+                stopped = dict(ready=False, reason='executor_failed_or_interrupted', needs_attention=True)
+                continue
             except InvalidExecutorResult:
                 stopped = dict(ready=False, reason='invalid_executor_result', needs_attention=True)
                 continue
@@ -210,6 +226,8 @@ def select(store, execution_id, index, task_ids, *, condition_adapter, force, us
         target = next((d for d in decision['decisions'] if d['ready']), None)
         if not target and decision['decisions'][0].get('needs_attention'):
             # Do not freeze an idle selection while the original result needs repair.
+            if decision['decisions'][0]['reason'] == 'executor_failed_or_interrupted':
+                raise StoppedExecutor('Original executor failed or was interrupted')
             raise InvalidExecutorResult('Stopped executor result is missing or invalid; the run and its inputs are retained')
         if target and 'finish_run_id' in target:
             return {}, dict(plan=decision, task_id=target['task_id'], run_id=target['finish_run_id'], finish_only=True)
@@ -260,13 +278,17 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
             store.bind_new_operation(operation(execution_id, phase, index), store.issued_ids[execution_id])
     store.transact(operation(execution_id, 'begin'), request, lambda snapshot: ({}, {'execution_id': execution_id}))
     steps, used = [], []
-    finish = None
+    saved = None
     reason, attention = 'limit_reached', False
     with store.lock(store.local / ('execute-' + digest(execution_id) + '.lock')), ExitStack() as lifetime:
         for index in range(limit):
-            signals.sync(store)
-            choice = select(store, execution_id, index, task_ids, condition_adapter=checker,
-                            force=force and index == 0, used=used)
+            delivery = signals.sync(store)
+            try:
+                choice = select(store, execution_id, index, task_ids, condition_adapter=checker,
+                                force=force and index == 0, used=used)
+            except StoppedExecutor:
+                reason, attention = 'executor_failed_or_interrupted', True
+                break
             task_id, run_id = choice['task_id'], choice['run_id']
             if task_id is None:
                 reason = 'no_ready_task'
@@ -313,7 +335,6 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                     raise TaskError('Run ownership differs from the saved execution admission')
             if current['status'] != 'running':
                 if current['status'] in ('succeeded', 'failed', 'cancelled'):
-                    signals.require_delivery(signals.sync(store, task_id=task_id))
                     maintenance.maintain(store, task_id, run_id)
                 steps.append(dict(task_id=task_id, run_id=run_id, outcome=current['status']))
                 used.append(task_id)
@@ -347,36 +368,32 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                     steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
                     break
             value = worker_result(result_path, current)
-            finish = partial(runtime.publish, store, finish_id, task_id, run_id,
-                             outcome=value['outcome'], summary=value['summary'],
-                             completion_record=value.get('completion'), input_results=value.get('input_results'))
-            saved = finish()
+            saved = runtime.publish(store, finish_id, task_id, run_id,
+                                    outcome=value['outcome'], summary=value['summary'],
+                                    completion_record=value.get('completion'), input_results=value.get('input_results'))
+            delivery = saved['notifications']
             steps.append(dict(task_id=task_id, run_id=run_id, outcome=saved['status']))
             used.append(task_id)
             if saved['status'] != 'succeeded':
                 reason, attention = 'task_not_succeeded', True
                 break
-        # Recheck after releasing the last task's slot. Arrivals in the close
-        # gap remain durable and are visible to this caller or its next trigger.
-        delivery = signals.sync(store)
-        snapshot = store.snapshot()
-        if finish and not store.contains(snapshot.commit, saved['authority_commit']):
-            observed = runtime.load_run(snapshot, task_id, run_id)[2]
-            receipt_path = CONTROL + '/operations/' + finish_id + '.json'
-            if observed['status'] != 'running' and snapshot.metadata(receipt_path):
-                # Another caller accepted this same finish at a newer main.
-                # Replaying validates the request and returns its durable result.
-                saved = finish()
-                steps[-1]['outcome'] = saved['status']
-            elif observed['status'] == 'running':
-                saved = finish()
-                snapshot = store.snapshot()
-                if not store.contains(snapshot.commit, saved['authority_commit']):
-                    raise TaskError('Finish is still pending; retry execution ' + execution_id)
-            else:
-                steps[-1]['outcome'] = observed['status']
-                reason, attention = 'finish_superseded', True
-        remaining = plan(store, task_ids, condition_adapter=checker, used=used, snapshot=snapshot)
+        # This scan schedules later work. The next invocation owns any retry.
+        try:
+            snapshot = store.snapshot()
+            delivery = signals.sync(store, snapshot=snapshot)
+            if delivery.get('authority_commit'):
+                snapshot = Snapshot(store, delivery['authority_commit'])
+            remaining = plan(store, task_ids, condition_adapter=checker, used=used, snapshot=snapshot)
+            if saved and snapshot.commit != saved['authority_commit']:
+                # A later snapshot for scheduling may already contain a different terminal outcome.
+                observed = runtime.run_record(snapshot, task_id, run_id)
+                if observed and observed['status'] not in ('running', saved['status']):
+                    steps[-1]['outcome'] = observed['status']
+                    reason, attention = 'finish_superseded', True
+        except (GitFailure, TaskError):
+            if not steps or steps[-1]['outcome'] == 'unknown':
+                raise
+            remaining = dict(protocol=PROTOCOL, commit=None, decisions=[], pending=True)
         return dict(protocol=PROTOCOL, execution_id=execution_id, steps=steps, reason=reason,
                     needs_attention=attention or delivery['needs_attention'], notifications=delivery,
                     next=remaining, pending_tasks=[d['task_id'] for d in remaining['decisions'] if d['ready']])
