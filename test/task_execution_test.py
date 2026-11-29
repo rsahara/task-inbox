@@ -281,6 +281,38 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(replay['steps'][0]['outcome'], 'lost')
         self.assertTrue(replay['needs_attention'])
 
+    def test_next_notification_commit_includes_a_concurrent_terminal_outcome(self):
+        from task_main_inbox_test import interface, signal
+
+        self.setup_tasks()
+        self.add('source', interface=interface())
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.start('prior', task='source')
+        self.prepare('prior', task='source')
+        signals.put(self.sa, 'source', 'prior', signal())
+        runtime.publish(self.sa, 'publish-prior', 'source', 'prior', outcome='succeeded')
+        self.send()
+        publish, sync = runtime.publish, signals.sync
+
+        def lose_finish(store, operation_id, task_id, run_id, **kwargs):
+            with patch.object(store, 'push', return_value=None):
+                saved = publish(store, operation_id, task_id, run_id, **kwargs)
+            signals.subscribe(self.sb, 'late', 'source', 't', signal_id='data-a', initial='current')
+
+            def recover_before_delivery(store, **options):
+                runtime.recover(self.sb, 'stop', task_id, run_id, stopped=True, settled=True, evidence='fixture')
+                return sync(store, **options)
+            notify.side_effect = recover_before_delivery
+            return saved
+
+        with patch.object(signals, 'sync', wraps=sync) as notify, patch.object(runtime, 'publish', side_effect=lose_finish):
+            result = self.execute()
+        self.assertEqual(result['next']['commit'], result['notifications']['authority_commit'])
+        self.assertEqual(result['notifications']['delivered'], 1)
+        self.assertEqual(result['steps'][0]['outcome'], 'lost')
+        self.assertEqual(result['reason'], 'finish_superseded')
+        self.assertTrue(result['needs_attention'])
+
     def test_saved_selection_bounds_start_for_a_stable_caller_id_from_another_clone(self):
         self.setup_tasks(); self.send()
         with patch.object(runtime, 'start', side_effect=TaskError('Interrupted before admission')), \

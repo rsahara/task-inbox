@@ -129,8 +129,8 @@ The entrypoint scans pending work after a successful finish. When this scan
 delivers a notification, its next plan includes the newly saved message. It accepts the push
 response and sends a missing finish on the next invocation that finds the original
 run still occupying its slot. This scan can return `finish_pending` for that next
-invocation. The main snapshot used for scheduling supplies the outcome if
-another operation already closed the same run. If later planning cannot complete,
+invocation. The latest main snapshot obtained for scheduling, including a
+notification update, supplies the outcome if another operation closed the same run. If later planning cannot complete,
 the completed step keeps its outcome and `next.pending` is true. Retry planning before treating an
 empty list of pending tasks as idle in this case. Requests
 arriving after that read stay durable for the next caller invocation. A scheduler

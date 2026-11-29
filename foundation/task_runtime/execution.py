@@ -400,15 +400,17 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
         # This scan schedules later work. The next invocation owns any retry.
         try:
             snapshot = store.snapshot()
-            if saved and snapshot.commit != saved['authority_commit']:
-                # A later snapshot for scheduling may already contain a different terminal outcome.
-                observed = runtime.run_record(snapshot, task_id, run_id)
-                if observed and observed['status'] not in ('running', saved['status']):
-                    steps[-1]['outcome'] = observed['status']
-                    reason, attention = 'finish_superseded', True
-            delivery = signals.sync(store, participant=participant, snapshot=snapshot)
-            if delivery.get('authority_commit'):
-                snapshot = Snapshot(store, delivery['authority_commit'])
+            try:
+                delivery = signals.sync(store, participant=participant, snapshot=snapshot)
+                if delivery.get('authority_commit'):
+                    snapshot = Snapshot(store, delivery['authority_commit'])
+            finally:
+                if saved and snapshot.commit != saved['authority_commit']:
+                    # A later snapshot for scheduling may already contain a different terminal outcome.
+                    observed = runtime.run_record(snapshot, task_id, run_id)
+                    if observed and observed['status'] not in ('running', saved['status']):
+                        steps[-1]['outcome'] = observed['status']
+                        reason, attention = 'finish_superseded', True
             remaining = plan(store, task_ids, condition_adapter=checker, used=used, snapshot=snapshot, runner=runner)
         except (GitFailure, TaskError):
             if not steps or steps[-1]['outcome'] == 'unknown':
