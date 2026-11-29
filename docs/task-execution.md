@@ -97,7 +97,10 @@ tasks are still evaluated. Executing that task reports a command error (exit
 status 1) and keeps its inputs and slot. Once the original evidence is restored,
 the same execution ID can retry the selection. Required output signal confirmations
 are checked against the run's pinned task definition before accepting a
-successful terminal result. A surviving exit marker with
+successful terminal result. Bundled input IDs and results must also be valid before
+the runtime freezes the finish request. An invalid first result can be corrected.
+Once a finish candidate exists, recovery requires the result bound to that candidate.
+A surviving exit marker with
 missing workspace state also leaves the selection open for repair.
 
 Normal execution synchronizes signals, selects the first eligible task, persists

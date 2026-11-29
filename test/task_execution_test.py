@@ -133,6 +133,11 @@ class ExecutionTest(fixtures.RuntimeCase):
             self.assertEqual(execution.plan(self.sb, ['t'])['decisions'][0]['reason'], 'busy')
             choice = execution.plan(self.sa, ['t'])['decisions'][0]
             self.assertEqual(choice['reason'], 'finish_pending')
+            path = execution.stopped_result(self.sa, self.sa.snapshot(), 't', choice['finish_run_id'])
+            original = json.loads(path.read_text())
+            atomic_json(path, dict(original, summary='different request'))
+            self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'invalid_executor_result')
+            atomic_json(path, original)
             result = self.execute('new-trigger')
         launch.assert_called_once()
         self.assertEqual(result['steps'], [dict(task_id='t', run_id=choice['finish_run_id'], outcome='succeeded')])
@@ -422,6 +427,32 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertFalse(decision['ready'])
         self.assertEqual(decision['reason'], result['reason'])
         self.assertEqual(execution.plan(self.sb, ['a'])['decisions'][0]['reason'], 'busy')
+
+    def test_unrecognized_input_can_be_corrected_before_the_original_finish_is_sent(self):
+        self.setup_tasks()
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        self.script('import json, sys\nfrom pathlib import Path\n'
+                    'c = json.loads(Path(sys.argv[1]).read_text())\n'
+                    'r = {k: c["run"][k] for k in ("task_id","run_id","generation")}\n'
+                    'r.update(protocol=c["protocol"], outcome="succeeded", summary="done", '
+                    'input_results={"missing": {"status": "succeeded"}})\n'
+                    'Path(c["result_path"]).write_text(json.dumps(r))\n')
+        with self.assertRaisesRegex(TaskError, 'not present'):
+            self.execute('original')
+        run, = runtime.list_runs(self.sa.snapshot(), 't')
+        self.assertEqual(run['status'], 'running')
+        self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'invalid_executor_result')
+        original = self.sa.local / 'publications' / ('finish-' + run['run_id'] + '.json')
+        self.assertFalse(original.exists())
+        path = self.sa.local / 'executions' / digest('original') / '0/result.json'
+        result = json.loads(path.read_text())
+        result['input_results'] = {'one': {'status': 'succeeded'}}
+        atomic_json(path, result)
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            done = self.execute('corrected')
+        self.assertEqual(done['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
+        self.assertEqual(task_io.pending(self.sb, 't')['messages'], [])
 
     def test_missing_required_output_can_be_repaired_before_finishing_the_original_run(self):
         from task_main_inbox_test import interface, signal

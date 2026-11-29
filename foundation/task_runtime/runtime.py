@@ -638,12 +638,12 @@ def publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", d
     return dict(result, notifications=delivery)
 
 
-def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", discard_output=False, completion_record=None, input_results=None):
+def publication_request(task_id, run_id, *, outcome=None, summary="", discard_output=False,
+                        completion_record=None, input_results=None):
     if outcome not in (None, "succeeded", "failed", "cancelled"):
         raise TaskError("Invalid run outcome")
     if discard_output and outcome not in ("failed", "cancelled"):
         raise TaskError("Only failed or cancelled runs can finish without adopting their output")
-    state_path = local_state(store, task_id, run_id)
     request = dict(kind="run-finish" if outcome else "run-publish", task_id=task_id,
                    run_id=run_id, outcome=outcome, summary=summary, discard_output=discard_output)
     if input_results is not None:
@@ -654,6 +654,13 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
         if not outcome:
             raise TaskError('Completion evidence can be supplied only with finish')
         request['completion'] = completion_record
+    return request
+
+
+def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", discard_output=False, completion_record=None, input_results=None):
+    request = publication_request(task_id, run_id, outcome=outcome, summary=summary, discard_output=discard_output,
+                                  completion_record=completion_record, input_results=input_results)
+    state_path = local_state(store, task_id, run_id)
     # Replays must reconcile the original candidate even after termination or
     # workspace removal; never regenerate the requested operation's source.
     operation_path = store.local / "publications" / (identity(operation_id) + ".json")
@@ -683,6 +690,9 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             if outcome:
                 from . import completion
                 completion.finish(run, outcome, completion_record)
+                if input_results is not None:
+                    # A rejected input must not freeze an operation that has never been sent.
+                    main_io.complete_changes(snapshot, task_id, run, input_results)
             if state_path.exists() and not discard_output:
                 state = json.loads(state_path.read_text())
                 if authority_inbox and outcome == 'succeeded':

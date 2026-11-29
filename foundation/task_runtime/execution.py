@@ -127,9 +127,15 @@ def stopped_result(store, snapshot, task_id, run_id):
         value = worker_result(result, run)
         try:
             completion.finish(dict(run), value['outcome'], value.get('completion'))
+            original = store.local / 'publications' / ('finish-' + run_id + '.json')
+            evidence = local
+            if original.is_file():
+                prepared = json.loads(original.read_text())
+                request = runtime.publication_request(task_id, run_id, **finish_arguments(value))
+                if prepared['request_hash'] != digest(request):
+                    raise InvalidExecutorResult('Restore the original result for the prepared finish')
+                evidence = prepared.get('local_confirmation', {})
             if value['outcome'] == 'succeeded' and main_io.enabled(snapshot):
-                original = store.local / 'publications' / ('finish-' + run_id + '.json')
-                evidence = json.loads(original.read_text())['local_confirmation'] if original.is_file() else local
                 definition = Snapshot(store, run['definition_commit'])
                 task = runtime.load_task(definition, task_id)[0]
                 interfaces.require_outputs(task, evidence)
@@ -235,6 +241,11 @@ def select(store, execution_id, index, task_ids, *, condition_adapter, force, us
         return {}, dict(plan=decision, task_id=target['task_id'] if target else None, run_id=run_id)
 
     return store.transact(selection_id, request, apply)
+
+
+def finish_arguments(value):
+    return dict(outcome=value['outcome'], summary=value['summary'],
+                completion_record=value.get('completion'), input_results=value.get('input_results'))
 
 
 def worker_result(path, run):
@@ -368,9 +379,7 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                     steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
                     break
             value = worker_result(result_path, current)
-            saved = runtime.publish(store, finish_id, task_id, run_id,
-                                    outcome=value['outcome'], summary=value['summary'],
-                                    completion_record=value.get('completion'), input_results=value.get('input_results'))
+            saved = runtime.publish(store, finish_id, task_id, run_id, **finish_arguments(value))
             delivery = saved['notifications']
             steps.append(dict(task_id=task_id, run_id=run_id, outcome=saved['status']))
             used.append(task_id)
