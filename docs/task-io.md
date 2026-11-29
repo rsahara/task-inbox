@@ -151,8 +151,12 @@ commit. A successful push returns immediately. If the update is absent, the
 original input remains pending. Retry the same operation and payload within
 the run. A replacement run uses its own operation ID and the same destination
 message ID. On legacy separate refs, forwarding verifies the immutable
-destination message before acknowledging the source. Ordinary sends use the
-successful push response in either format.
+destination message before acknowledging the source. If the sender stops
+between these writes, retry with the same destination ID and payload.
+The `fenced_lease` and `generation_timeout` policies require schema 11 for
+forwarding: their ownership check applies to the main update, and a separate
+legacy inbox ref can otherwise accept a delayed write after revocation.
+Ordinary sends use the successful push response in either format.
 
 Under schema 11, `io complete` writes the accepted receipt in one authority
 transaction, independently of terminal finish. It does not snapshot dirty

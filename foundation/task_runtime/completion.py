@@ -2,7 +2,7 @@
 import copy
 from .store import TaskError, digest, encode, identity
 
-STATES = {'succeeded', 'failed', 'unknown', 'not_started'}
+STATES = ('succeeded', 'failed', 'unknown', 'not_started')
 KEYS = ('repository_id', 'task_id', 'run_id', 'generation')
 
 

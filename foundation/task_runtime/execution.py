@@ -100,6 +100,10 @@ def stopped_result(store, snapshot, task_id, run_id):
         local = json.loads(state.read_text())
     except FileNotFoundError:
         return None
+    except (OSError, ValueError, RecursionError):
+        raise InvalidExecutorResult('Cannot read the original executor state') from None
+    if not isinstance(record, dict) or not isinstance(local, dict) or not isinstance(local.get('path'), str):
+        raise InvalidExecutorResult('Invalid original executor state')
     workspace = Path(local['path'])
     if workspace.name != 'work' or workspace.parent.parent.parent != store.local / 'executions':
         return None
@@ -211,11 +215,11 @@ def select(store, execution_id, index, task_ids, *, condition_adapter, force, us
 
 
 def worker_result(path, run):
-    if not path.is_file() or path.is_symlink() or path.stat().st_size > 262144:
-        raise InvalidExecutorResult('Executor must write a bounded result file before returning success')
     try:
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 262144:
+            raise InvalidExecutorResult('Executor must write a bounded result file before returning success')
         value = json.loads(path.read_text())
-    except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         raise InvalidExecutorResult('Executor must supply a readable JSON result for the original run') from None
     if (not isinstance(value, dict) or value.get('protocol') != PROTOCOL
             or type(value.get('generation')) is not int

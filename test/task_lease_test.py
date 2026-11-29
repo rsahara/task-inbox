@@ -179,6 +179,34 @@ class LeaseValidationTest(unittest.TestCase):
 
 
 class LeaseTests(LeaseCase):
+    def test_legacy_forward_cannot_publish_outside_the_lease_guard(self):
+        self.c.add('viewer')
+        self.enable()
+        task_io.send(self.c.sa, 'source-input', 't', 'input', 'work', {})
+        self.c.start()
+        before = self.c.sa.fetch()
+        with self.assertRaisesRegex(TaskError, 'requires schema 11'):
+            task_io.forward(self.c.sa, 'transfer', 't', 'r', 'input', 'viewer', 'out', 'work', {})
+        self.assertEqual(self.c.sb.fetch(), before)
+        self.assertIsNone(self.c.sb.remote_tip('refs/heads/task-io/viewer/inbox'))
+        self.assertEqual(task_io.status(self.c.sb, 't', 'input')['status'], 'pending')
+
+    def test_main_inbox_forward_fences_delivery_and_source_receipt_at_the_same_cas(self):
+        self.c.add('viewer')
+        self.enable()
+        main_io.migrate(self.c.sa, 'inbox', drained=True)
+        self.c.start()
+        for mid in ('one', 'two'):
+            task_io.send(self.c.sa, 'source-' + mid, 't', mid, 'work', {})
+        def forward(mid):
+            return task_io.forward(self.c.sa, 'transfer-' + mid, 't', 'r', mid, 'viewer', mid, 'work', {})
+        forward('one')
+        self.settings(advance_on_cas_ms=300001)
+        with self.assertRaisesRegex(TransportError, 'lease_guard_rejected'):
+            forward('two')
+        self.assertEqual({m['id'] for m in task_io.pending(self.c.sb, 'viewer')['messages']}, {'one'})
+        self.assertEqual({m['id'] for m in task_io.pending(self.c.sb, 't')['messages']}, {'two'})
+
     def test_main_inbox_emit_rechecks_expiry_after_initial_ownership_check(self):
         self.enable()
         main_io.migrate(self.c.sa, 'main-inbox', drained=True)

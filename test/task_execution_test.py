@@ -140,6 +140,10 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
         path.unlink()
         self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
+        malformed = json.loads(valid)
+        malformed['completion']['steps']['git']['status'] = []
+        path.write_text(json.dumps(malformed))
+        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
         missing = json.loads(valid)
         missing.pop('completion')
         path.write_text(json.dumps(missing))
@@ -147,6 +151,12 @@ class ExecutionTest(fixtures.RuntimeCase):
         path.write_text(json.dumps(dict(json.loads(valid), input_results={'absent': {'status': 'succeeded'}})))
         self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
         path.write_bytes(valid)
+        marker = runtime.local_state(self.sa, 't', run_id).with_suffix('.execution.json')
+        original_marker = marker.read_bytes()
+        for invalid_marker in ('[]', '{'):
+            marker.write_text(invalid_marker)
+            self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
+        marker.write_bytes(original_marker)
         read_inputs = execution.inputs
         def break_later_inputs(store, snapshot, task_id, interface):
             if runtime.load_run(snapshot, task_id, run_id)[2]['status'] == 'running':
