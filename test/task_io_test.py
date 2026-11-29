@@ -48,6 +48,8 @@ class TaskIOTest(fixtures.RuntimeCase):
         self.send()
         self.start()
         args = ('transfer', 't', 'r', 'one', 'target', 'out', 'example', {'value': 'one'})
+        with patch.object(self.sa, 'push', return_value=None), patch('time.sleep'), self.assertRaisesRegex(TaskError, 'operation transfer$'):
+            task_io.forward(self.sa, *args)
         push = task_io.IOStore.push
         def miss_send(stream, ref, candidate, expected, **kwargs):
             if stream.manifest['task_id'] == 'target' and expected:
@@ -61,6 +63,25 @@ class TaskIOTest(fixtures.RuntimeCase):
         self.assertEqual(task_io.forward(self.sb, *args), result)
         self.assertEqual([m['id'] for m in task_io.pending(self.sb, 'target')['messages']], ['out'])
         self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
+
+    def test_rejected_legacy_forward_keeps_the_source_result_editable(self):
+        self.setup_io()
+        self.add('target')
+        self.send('one')
+        self.send('two')
+        self.start()
+        task_io.send(self.sa, 'existing', 'target', 'occupied', 'work', {'other': True})
+        for mid in ('one', 'two'):
+            with self.assertRaises(task_io.MessageConflict):
+                task_io.forward(self.sa, 'forward-' + mid, 't', 'r', mid, 'target', 'occupied', 'work', {})
+            self.assertEqual(task_io.status(self.sb, 't', mid)['status'], 'pending')
+        task_io.forward(self.sa, 'corrected', 't', 'r', 'one', 'target', 'free', 'work', {})
+        task_io.complete(self.sa, 'failed', 't', 'r', 'two', {'status': 'failed'})
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
+        self.assertEqual(task_io.status(self.sb, 't', 'two')['status'], 'failed')
+        with self.assertRaises(TaskError):
+            task_io.forward(self.sa, 'later', 't', 'r', 'two', 'target', 'unexpected', 'work', {})
+        self.assertEqual({m['id'] for m in task_io.pending(self.sb, 'target')['messages']}, {'occupied', 'free'})
 
     def test_upgrade_keeps_existing_default_inbox_and_pending_messages(self):
         self.add(); sent = self.send(); run = self.start()

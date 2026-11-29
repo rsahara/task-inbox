@@ -50,6 +50,13 @@ def require_terminal(run, outcome=None):
     return value
 
 
+def finish(run, outcome, evidence):
+    """Apply the supplied evidence, or use the business result already recorded."""
+    if evidence is not None:
+        update(run, evidence)
+    return require_terminal(run, outcome)
+
+
 def record(store, operation_id, task_id, run_id, value):
     from . import runtime
     request = dict(kind='run-completion', task_id=task_id, run_id=run_id, evidence=value)

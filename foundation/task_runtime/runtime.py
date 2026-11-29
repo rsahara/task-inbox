@@ -689,9 +689,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             workspace_evidence_id = None
             if outcome:
                 from . import completion
-                if completion_record is not None:
-                    completion.update(run, completion_record)
-                completion.require_terminal(run, outcome)
+                completion.finish(run, outcome, completion_record)
             if state_path.exists() and not discard_output:
                 state = json.loads(state_path.read_text())
                 workspace_evidence_id = state.get('workspace_evidence_id')
@@ -800,9 +798,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             run["last_publication_at"] = now()
             if outcome:
                 from . import completion
-                if completion_record is not None:
-                    completion.update(run, completion_record)
-                completion.require_terminal(run, outcome)
+                completion.finish(run, outcome, completion_record)
                 run.update(status=outcome, finished_at=now(), summary=summary)
                 release_slot(runtime, run)
                 if snapshot.json(CONTROL + '/config.json')['schema_version'] < 9:

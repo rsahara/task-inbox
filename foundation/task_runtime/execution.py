@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from . import completion, interfaces, layout, lifecycle, maintenance, runtime, signals, task_io
+from . import completion, interfaces, layout, lifecycle, main_io, maintenance, runtime, signals, task_io
 from .store import CONTROL, TaskError, atomic_json, digest, encode, git_support, identity
 
 PROTOCOL = 'task-inbox-execution/v1'
@@ -111,7 +111,15 @@ def stopped_result(store, snapshot, task_id, run_id):
     if (run['status'] == 'running' and record.get('run_id') == run_id
             and record.get('generation') == local.get('generation') == run['generation']
             and claim.get('launch_id') and claim['launch_id'] == record.get('launch_id')):
-        worker_result(result, run)
+        value = worker_result(result, run)
+        try:
+            completion.finish(dict(run), value['outcome'], value.get('completion'))
+            if value.get('input_results') is not None:
+                if not main_io.enabled(snapshot):
+                    raise TaskError('Bundled input results require main inbox storage')
+                main_io.complete_changes(snapshot, task_id, run, value['input_results'])
+        except TaskError as error:
+            raise InvalidExecutorResult(str(error)) from error
         return result
     return None
 

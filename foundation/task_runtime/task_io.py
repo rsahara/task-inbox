@@ -245,7 +245,7 @@ def pending(store, task_id, *, authority=None):
     return dict(task_id=task_id, ref=ref, commit=snapshot.commit, messages=rows)
 
 
-def _result(store, operation_id, task_id, run_id, message_id, value):
+def _result(store, operation_id, task_id, run_id, message_id, value, *, before_save=None):
     run = runtime.check(store, task_id, run_id)
     original, source = message(store, task_id, message_id)
     value = bounded(value)
@@ -257,10 +257,16 @@ def _result(store, operation_id, task_id, run_id, message_id, value):
     stream.ensure()
     path = 'results/' + message_id + '.json'
     def apply(snapshot):
-        runtime.check(store, task_id, run_id)
+        authority = store.snapshot()
+        runtime.check(store, task_id, run_id, snapshot=authority)
         prior = snapshot.json(path)
         if prior and prior != record:
             raise TaskError('A run result is immutable; reconcile its original operation')
+        if before_save:
+            accepted = authority.json(receipt_path(task_id, message_id, authority))
+            if accepted and (accepted['message_sha256'] != record['message_sha256'] or accepted['result'] != value):
+                raise TaskError('Message already completed with a different result')
+            before_save(authority)
         return ({path: encode(record)} if not prior else {}), record
     stream.transact(operation_id, dict(kind='io-result', record=record), apply)
     runtime.check(store, task_id, run_id)
@@ -351,7 +357,7 @@ def forward(store, operation_id, task_id, run_id, message_id, destination_task,
         if saved != outgoing:
             raise MessageConflict('Forwarded message differs from the requested envelope')
 
-    return _complete(store, operation_id, task_id, run_id, message_id, result, request=request, before_ack=deliver)
+    return _complete(store, operation_id, task_id, run_id, message_id, result, request=request, before_result=deliver)
 
 
 def complete(store, operation_id, task_id, run_id, message_id, value, *, authority=None):
@@ -364,8 +370,13 @@ def complete(store, operation_id, task_id, run_id, message_id, value, *, authori
         def accept(snapshot):
             return _main_receipt(snapshot, task_id, run_id, message_id, value)
         return store.transact(operation_id, request, accept)
+    return _complete(store, operation_id, task_id, run_id, message_id, value)
+
+
+def _complete(store, operation_id, task_id, run_id, message_id, value, *, request=None, before_result=None):
     try:
-        return _complete(store, operation_id, task_id, run_id, message_id, value)
+        return _legacy_complete(store, operation_id, task_id, run_id, message_id, value,
+                                request=request, before_result=before_result)
     except TaskError as error:
         # Phase receipts are implementation details. Retry instructions must
         # name the public request, while structured transport errors stay intact.
@@ -374,13 +385,13 @@ def complete(store, operation_id, task_id, run_id, message_id, value, *, authori
         message = str(error)
         for internal in (reservation_id(operation_id),
                          digest(dict(kind='io-complete-candidate', operation_id=operation_id)),
-                         'io-initialize'):
+                         digest(dict(kind='io-forward-send', operation_id=operation_id)), 'io-initialize'):
             if message.endswith('operation ' + internal):
                 raise TaskError(message[:-len(internal)] + operation_id) from None
         raise
 
 
-def _complete(store, operation_id, task_id, run_id, message_id, value, *, request=None, before_ack=None):
+def _legacy_complete(store, operation_id, task_id, run_id, message_id, value, *, request, before_result):
     value = bounded(value)
     if value.get('status') not in ('succeeded', 'failed', 'superseded'):
         raise TaskError('Only a reconciled terminal result can be acknowledged')
@@ -404,7 +415,7 @@ def _complete(store, operation_id, task_id, run_id, message_id, value, *, reques
     candidate_id = digest(dict(kind='io-complete-candidate', operation_id=operation_id))
     def apply(snapshot):
         run = runtime.load_run(snapshot, task_id, run_id, live=True)[2]
-        _result(store, candidate_id, task_id, run_id, message_id, value)
+        _result(store, candidate_id, task_id, run_id, message_id, value, before_save=before_result)
         receipt = _receipt(store, task_id, run_id, message_id, run)
         if receipt['result'] != value:
             raise TaskError('Saved result differs from the completion request')
@@ -412,8 +423,6 @@ def _complete(store, operation_id, task_id, run_id, message_id, value, *, reques
         prior = snapshot.json(location)
         if prior and (prior['message_sha256'] != receipt['message_sha256'] or prior['result'] != receipt['result']):
             raise TaskError('Message already completed with a different result')
-        if before_ack:
-            before_ack(snapshot)
         return ({}, prior) if prior else ({location: encode(receipt)}, receipt)
     # Store replays the original receipt before apply, including after run
     # retirement. Never require live ownership just to read an accepted result.

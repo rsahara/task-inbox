@@ -126,7 +126,7 @@ class ExecutionTest(fixtures.RuntimeCase):
         main_io.migrate(self.sa, 'main-inbox', drained=True)
         self.send()
         with patch.object(runtime, 'publish', side_effect=TaskError('finish interrupted')), self.assertRaisesRegex(TaskError, 'interrupted'):
-            self.execute('original')
+            self.execute('original', completion_contracts={'t': {'required': ['git'], 'context': {}}})
         choice = execution.plan(self.sa, ['t'])['decisions'][0]
         run_id = choice['finish_run_id']
         path = execution.stopped_result(self.sa, self.sa.snapshot(), 't', run_id)
@@ -139,6 +139,12 @@ class ExecutionTest(fixtures.RuntimeCase):
             return [(item['ready'], item['reason']) for item in execution.plan(self.sa, ['t', 'other'])['decisions']]
         self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
         path.unlink()
+        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
+        missing = json.loads(valid)
+        missing.pop('completion')
+        path.write_text(json.dumps(missing))
+        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
+        path.write_text(json.dumps(dict(json.loads(valid), input_results={'absent': {'status': 'succeeded'}})))
         self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
         path.write_bytes(valid)
         read_inputs = execution.inputs
