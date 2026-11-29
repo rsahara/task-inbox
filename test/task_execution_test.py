@@ -267,9 +267,13 @@ class ExecutionTest(fixtures.RuntimeCase):
                 saved = publish(store, operation_id, task_id, run_id, **kwargs)
             runtime.recover(self.sb, 'stop', task_id, run_id, stopped=True, settled=True,
                             evidence='fixture:process exited and finish not accepted')
+            sync.side_effect = TaskError('next notification unavailable')
             return saved
-        with patch.object(runtime, 'publish', side_effect=lose_finish):
+        with patch.object(signals, 'sync', wraps=signals.sync) as sync, patch.object(
+                runtime, 'publish', side_effect=lose_finish):
             result = self.execute()
+        self.assertEqual(result['reason'], 'finish_superseded')
+        self.assertTrue(result['next']['pending'])
         self.assertEqual(result['steps'][0]['outcome'], 'lost')
         self.assertTrue(result['needs_attention'])
         with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
