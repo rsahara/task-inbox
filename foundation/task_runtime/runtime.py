@@ -631,10 +631,10 @@ def checkpoint_ref(store, ref, source):
 
 
 def publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", discard_output=False, completion_record=None, input_results=None):
-    result, authority = _publish(store, operation_id, task_id, run_id, outcome=outcome,
+    result, authority, receipt_observed = _publish(store, operation_id, task_id, run_id, outcome=outcome,
                       summary=summary, discard_output=discard_output, completion_record=completion_record, input_results=input_results)
     from . import signals
-    delivery = signals.after_publication(store, task_id, authority, result)
+    delivery = signals.after_publication(store, task_id, authority, result, receipt_observed)
     if outcome:
         from . import maintenance
         maintenance.maintain(store, task_id, run_id)
@@ -701,7 +701,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             if receipt["request_hash"] != digest(request):
                 raise TaskError("Operation ID was already used for another request")
             return dict(receipt["result"], operation_id=operation_id, committed=True,
-                        authority_commit=snapshot.introduced_at(receipt_path)), snapshot
+                        authority_commit=snapshot.introduced_at(receipt_path)), snapshot, True
         preparation = prepared_publication(store, operation_path, request, snapshot)
         if preparation is not None:
             if preparation["has_checkpoint"]:

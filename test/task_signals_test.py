@@ -69,6 +69,22 @@ class SignalTest(RuntimeCase):
         self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
         self.assertEqual(signals.sync(self.sb)['delivered'], 2)
 
+    def test_old_main_defers_legacy_notices_until_the_next_publication(self):
+        self.prepared()
+        signals.put(self.sa, 'source', 'run', value())
+        push = self.sa.push
+        def delay_main(ref, *args, **options):
+            if ref != self.sa.ref:
+                return push(ref, *args, **options)
+        with patch.object(self.sa, 'push', side_effect=delay_main):
+            saved = runtime.publish(self.sa, 'save', 'source', 'run')
+        self.assertTrue(saved['committed'])
+        self.assertTrue(saved['notifications']['pending'])
+        self.assertEqual(task_io.pending(self.sb, 'viewer')['messages'], [])
+        replay = runtime.publish(self.sa, 'save', 'source', 'run')
+        self.assertEqual(replay['authority_commit'], saved['authority_commit'])
+        self.assertEqual(replay['notifications']['delivered'], 2)
+
     def test_legacy_notices_reuse_the_confirmed_main_for_each_subscriber(self):
         self.prepared()
         signals.put(self.sa, 'source', 'run', value())
@@ -96,11 +112,16 @@ class SignalTest(RuntimeCase):
         self.start('run', task='late-source')
         self.prepare('run', task='late-source')
         signals.put(self.sa, 'late-source', 'run', value(task_id='late-source'))
-        first = runtime.publish(self.sa, 'save', 'late-source', 'run')
+        from task_runtime.store import CONTROL, git
+        operation = self.sa.new_id()
+        receipt = ':(literal)' + CONTROL + '/operations/' + operation + '.json'
+        with patch('task_runtime.store.git', wraps=git) as calls:
+            first = runtime.publish(self.sa, operation, 'late-source', 'run')
         self.assertFalse(first['notifications']['required'])
+        self.assertFalse(any('--full-history' in call.args and receipt in call.args for call in calls.call_args_list))
         signals.subscribe(self.sb, 'late-route', 'late-source', 'viewer')
         with patch.object(self.sa, 'snapshot', wraps=self.sa.snapshot) as reads:
-            replay = runtime.publish(self.sa, 'save', 'late-source', 'run')
+            replay = runtime.publish(self.sa, operation, 'late-source', 'run')
         self.assertEqual(reads.call_count, 1)
         self.assertEqual(replay['authority_commit'], first['authority_commit'])
         self.assertEqual(replay['notifications']['delivered'], 1)

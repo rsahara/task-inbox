@@ -398,7 +398,7 @@ class Store:
         journal = self.local / "operations" / (operation_id + ".json")
         retention_ref = "refs/task-runtime-pending/" + self.local.name + "/" + operation_id
         fingerprint = digest(request)
-        def confirmed_result(state, receipt, commit, observed):
+        def confirmed_result(state, receipt, commit, observed, *, receipt_observed=True):
             state.update(done=True, receipt=receipt)
             atomic_json(journal, state)
             git(self.repo, "update-ref", "-d", retention_ref)
@@ -408,7 +408,7 @@ class Store:
             result = dict(receipt["result"], operation_id=operation_id, committed=True)
             if include_commit:
                 result["authority_commit"] = commit
-            return (result, observed) if with_snapshot else result
+            return (result, observed, receipt_observed) if with_snapshot else result
 
         with self.lock(journal.with_suffix(".lock")):
             state = json.loads(journal.read_text()) if journal.exists() else {"request_hash": fingerprint}
@@ -541,7 +541,7 @@ class Store:
                     raise TaskError("Push outcome is unknown; retry operation " + operation_id) from None
                 if accept_push:
                     # Return the same JSON types as a later receipt replay.
-                    return confirmed_result(state, json.loads(encode(receipt)), candidate, snapshot)
+                    return confirmed_result(state, json.loads(encode(receipt)), candidate, snapshot, receipt_observed=False)
                 # Some callers use this result as a grant to launch a process,
                 # perform an external action, or delete the only recovery ref.
                 # Establish their durable receipt before handing out that right.
