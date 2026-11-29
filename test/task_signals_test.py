@@ -91,6 +91,22 @@ class SignalTest(RuntimeCase):
         self.assertEqual(saved['notifications']['delivered'], 2)
         self.assertEqual(reads, 1)
 
+    def test_publication_replay_delivers_a_late_first_subscription_from_its_current_snapshot(self):
+        self.add('late-source')
+        self.start('run', task='late-source')
+        self.prepare('run', task='late-source')
+        signals.put(self.sa, 'late-source', 'run', value(task_id='late-source'))
+        first = runtime.publish(self.sa, 'save', 'late-source', 'run')
+        self.assertFalse(first['notifications']['required'])
+        signals.subscribe(self.sb, 'late-route', 'late-source', 'viewer')
+        with patch.object(self.sa, 'snapshot', wraps=self.sa.snapshot) as reads:
+            replay = runtime.publish(self.sa, 'save', 'late-source', 'run')
+        self.assertEqual(reads.call_count, 1)
+        self.assertEqual(replay['authority_commit'], first['authority_commit'])
+        self.assertEqual(replay['notifications']['delivered'], 1)
+        message, = task_io.pending(self.sb, 'viewer')['messages']
+        self.assertEqual(message['payload']['task_id'], 'late-source')
+
     def test_legacy_inbox_read_failure_after_one_delivery_can_resume(self):
         from task_runtime.store import GitFailure
         self.prepared()

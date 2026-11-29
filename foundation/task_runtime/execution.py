@@ -94,6 +94,12 @@ class StoppedExecutor(TaskError):
     """A bound executor stopped without a successful process exit."""
 
 
+def matches_execution_claim(run, record):
+    launch = (run.get('execution_claim') or {}).get('launch_id')
+    return (launch and record.get('launch_id') == launch and record.get('run_id') == run['run_id']
+            and record.get('generation') == run['generation'])
+
+
 def stopped_result(store, snapshot, task_id, run_id):
     """Find the owning executor's result without launching another worker."""
     state = runtime.local_state(store, task_id, run_id)
@@ -115,11 +121,9 @@ def stopped_result(store, snapshot, task_id, run_id):
     if workspace.name != 'work' or workspace.parent.parent.parent != store.local / 'executions':
         return None
     run = runtime.load_run(snapshot, task_id, run_id)[2]
-    claim = run.get('execution_claim') or {}
     result = workspace.parent / 'result.json'
-    if (run['status'] == 'running' and record.get('run_id') == run_id
-            and record.get('generation') == local.get('generation') == run['generation']
-            and claim.get('launch_id') and claim['launch_id'] == record.get('launch_id')):
+    if (run['status'] == 'running' and local.get('generation') == run['generation']
+            and matches_execution_claim(run, record)):
         if record['phase'] == 'exited' and type(record.get('exit_code')) is not int:
             raise InvalidExecutorResult('Invalid original executor exit code')
         if record['phase'] == 'interrupted' or record['exit_code'] != 0:
@@ -366,7 +370,9 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                 context_path, result_path = directory / 'context.json', directory / 'result.json'
                 marker = runtime.local_state(store, task_id, run_id).with_suffix('.execution.json')
                 execution = json.loads(marker.read_text()) if marker.is_file() else None
-                if current.get('execution_claim') and not (execution and execution['phase'] in ('claiming', 'exited')):
+                if current.get('execution_claim') and not (
+                        execution and execution.get('phase') in ('claiming', 'exited', 'interrupted')
+                        and matches_execution_claim(current, execution)):
                     reason, attention = 'execution_outcome_unknown', True
                     steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
                     break

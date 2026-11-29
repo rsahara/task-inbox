@@ -496,6 +496,24 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(decision['reason'], result['reason'])
         self.assertEqual(execution.plan(self.sb, ['a'])['decisions'][0]['reason'], 'busy')
 
+    def test_original_and_new_execution_ids_report_the_same_bound_interruption(self):
+        self.setup_tasks()
+        self.send()
+        self.worker.write_text('invalid executable format')
+        with self.assertRaises(OSError):
+            self.execute('original')
+        run, = runtime.list_runs(self.sa.snapshot(), 't')
+        marker = runtime.local_state(self.sa, 't', run['run_id']).with_suffix('.execution.json')
+        stopped = json.loads(marker.read_text())
+        self.assertEqual(stopped['phase'], 'interrupted')
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            for caller in ('original', 'new'):
+                result = self.execute(caller)
+                self.assertEqual(result['reason'], 'executor_failed_or_interrupted')
+                self.assertTrue(result['needs_attention'])
+            atomic_json(marker, dict(stopped, launch_id='another-launch'))
+            self.assertEqual(self.execute('original')['reason'], 'execution_outcome_unknown')
+
     def test_stopped_executor_does_not_block_another_runner_using_a_free_slot(self):
         self.add(max_runners=2, interface=declaration('manual'))
         signals.enable(self.sa, 'signals')

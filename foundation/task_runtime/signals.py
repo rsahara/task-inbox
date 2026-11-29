@@ -294,13 +294,15 @@ def after_publication(store, task_id, authority, result):
     if not enabled(authority):
         return sync(store, task_id=task_id, snapshot=authority)
     if not main_io.enabled(authority):
-        candidate = Snapshot(store, result['authority_commit'])
-        routes = candidate.json(SUBSCRIPTIONS, {}).get('subscriptions', [])
-        if not any(route['task_id'] == task_id for route in routes) or not catalog(candidate, task_id):
-            return dict(required=False, delivered=0, blocked=[], needs_attention=False)
+        receipt = CONTROL + '/operations/' + result['operation_id'] + '.json'
         try:
-            # Cross-ref notices describe confirmed main; any missing ones can be synced later.
-            authority = store.snapshot()
+            # A replay already read the main that contains this publication and its current routes.
+            if receipt not in authority.metadata_snapshot(receipt).entries:
+                candidate = Snapshot(store, result['authority_commit'])
+                routes = candidate.json(SUBSCRIPTIONS, {}).get('subscriptions', [])
+                if not any(route['task_id'] == task_id for route in routes) or not catalog(candidate, task_id):
+                    return dict(required=False, delivered=0, blocked=[], needs_attention=False)
+                authority = store.snapshot()
             if not main_io.enabled(authority):
                 delivery = sync(store, task_id=task_id, snapshot=authority)
                 return require_delivery(delivery)
