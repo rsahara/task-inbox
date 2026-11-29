@@ -781,6 +781,27 @@ Path(context['result_path']).write_text(json.dumps(result))
         self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
         self.assertEqual(task_io.pending(self.sb, 't')['messages'], [])
 
+    def test_admission_reports_an_invalid_concurrent_result_as_an_error(self):
+        self.setup_tasks()
+        self.send()
+        broken = self.base / 'missing-result-worker'
+        broken.write_text('#!' + sys.executable + '\npass\n')
+        broken.chmod(0o700)
+        start = runtime.start
+
+        def race(store, operation, task, runner, **kwargs):
+            if runner == 'worker':
+                with self.assertRaises(execution.InvalidExecutorResult):
+                    execution.execute(store, 'competing', [task], 'other-runner', str(broken))
+            return start(store, operation, task, runner, **kwargs)
+
+        with patch.object(runtime, 'start', side_effect=race):
+            with self.assertRaisesRegex(execution.InvalidExecutorResult, 'missing or invalid'):
+                self.execute('selected')
+        run, = runtime.list_runs(self.sb.snapshot(), 't')
+        self.assertEqual((run['status'], run['runner_id']), ('running', 'other-runner'))
+        self.assertEqual(len(task_io.pending(self.sb, 't')['messages']), 1)
+
     def test_admission_rechecks_inbox_after_another_worker_consumed_selected_inputs(self):
         self.setup_tasks(); self.send()
         original = runtime.start

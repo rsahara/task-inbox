@@ -222,6 +222,15 @@ def operation(execution_id, phase, index=None):
     return 'execute-' + digest([execution_id, phase, index])[:48]
 
 
+def raise_for_stopped(decision):
+    if not decision.get('needs_attention'):
+        return
+    if decision['reason'] == 'executor_failed_or_interrupted':
+        raise StoppedExecutor('Original executor failed or was interrupted')
+    if decision['reason'] == 'invalid_executor_result':
+        raise InvalidExecutorResult('Stopped executor result is missing or invalid; the run and its inputs are retained')
+
+
 def select(store, execution_id, index, task_ids, *, condition_adapter, force, used, runner):
     request = dict(kind='execution-select', execution_id=execution_id, index=index)
     selection_id = operation(execution_id, 'select', index)
@@ -241,11 +250,8 @@ def select(store, execution_id, index, task_ids, *, condition_adapter, force, us
         decision = plan(store, task_ids, condition_adapter=condition_adapter,
                         force=force, snapshot=snapshot, used=used, runner=runner)
         target = next((d for d in decision['decisions'] if d['ready']), None)
-        if not target and decision['decisions'][0].get('needs_attention'):
-            # Do not freeze an idle selection while the original result needs repair.
-            if decision['decisions'][0]['reason'] == 'executor_failed_or_interrupted':
-                raise StoppedExecutor('Original executor failed or was interrupted')
-            raise InvalidExecutorResult('Stopped executor result is missing or invalid; the run and its inputs are retained')
+        if not target:
+            raise_for_stopped(decision['decisions'][0])
         if target and 'finish_run_id' in target:
             return {}, dict(plan=decision, task_id=target['task_id'], run_id=target['finish_run_id'], finish_only=True)
         run_id = store.new_id(snapshot.commit, 'execute-', operation_prefix=None) if target else None
@@ -335,6 +341,7 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                     decision = plan(store, [task_id], condition_adapter=checker,
                                     force=force and index == 0 and task_id == task_ids[0],
                                     used=used, snapshot=snapshot, runner=runner)['decisions'][0]
+                    raise_for_stopped(decision)
                     if not decision['ready'] or decision.get('finish_run_id'):
                         raise TaskError('Execution admission changed: ' + decision['reason'])
 
@@ -342,6 +349,9 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                     admitted = runtime.start(store, start_id, task_id, runner, run_id=run_id,
                                              admission_check=recheck, admission_key=operation(execution_id, 'select', index),
                                              completion_contract=contracts.get(task_id))
+                except StoppedExecutor:
+                    reason, attention = 'executor_failed_or_interrupted', True
+                    break
                 except TaskError as error:
                     if str(error).startswith('Execution admission changed: '):
                         reason = str(error).split(': ', 1)[1]
