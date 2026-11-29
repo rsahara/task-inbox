@@ -91,9 +91,11 @@ receipts, signal data and, under schema 11, inbox messages. Legacy inboxes are
 separately read append-only streams; a notice ahead of the authority snapshot
 requires a retry. `--check` does not run signal
 sync, write shared refs, admit a run or start a worker. A condition adapter is trusted
-to be read-only. A stopped executor with missing or invalid terminal evidence
-is reported as ineligible with reason `invalid_executor_result`. Other selected
-tasks are still evaluated. Executing that task reports a command error (exit
+to be read-only. If all slots are occupied, a stopped executor with missing
+or invalid terminal evidence makes the task ineligible with reason
+`invalid_executor_result`. On a task configured for several runners, another
+runner can use a free slot while the stopped run retains its own slot.
+Other selected tasks are still evaluated. Executing that task reports a command error (exit
 status 1) and keeps its inputs and slot. Once the original evidence is restored,
 the same execution ID can retry the selection. Required output signal confirmations
 are checked against the run's pinned task definition before accepting a
@@ -212,8 +214,8 @@ are reconciled, and it is never relaunched. A surviving local
 worker exit. On the owning checkout, a fresh invocation also recognizes that
 stopped executor in the occupied slot and completes its original result. A
 read-only check reports it as `finish_pending`. A bound nonzero exit or interruption
-is reported as `executor_failed_or_interrupted` on this checkout, including for
-a fresh execution ID. A finish candidate still goes through normal publication
+is reported as `executor_failed_or_interrupted` on this checkout when it blocks
+admission, including for a fresh execution ID. A finish candidate still goes through normal publication
 validation and ownership checks before it is saved. A running/ambiguous launch or loss of local execution
 evidence preserves ownership and returns `needs_attention`; a second clone must
 not infer that the old executor stopped. Use existing `run observe`, reports,

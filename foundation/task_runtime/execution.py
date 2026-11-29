@@ -149,23 +149,21 @@ def stopped_result(store, snapshot, task_id, run_id):
     return None
 
 
-def stopped_decision(store, snapshot, task_id, active):
+def stopped_decision(store, snapshot, task_id, task, active):
+    occupied = [slot['run_id'] for slot in active['slots'].values() if slot.get('run_id')]
     stopped = None
-    for slot in active['slots'].values():
-        if not slot.get('run_id'):
-            continue
+    for run_id in occupied:
         try:
-            result = stopped_result(store, snapshot, task_id, slot['run_id'])
+            if stopped_result(store, snapshot, task_id, run_id):
+                return dict(ready=True, reason='finish_pending', finish_run_id=run_id)
         except StoppedExecutor:
             stopped = dict(ready=False, reason='executor_failed_or_interrupted', needs_attention=True)
-            continue
         except InvalidExecutorResult:
             stopped = dict(ready=False, reason='invalid_executor_result', needs_attention=True)
-            continue
-        if result:
-            stopped = dict(ready=True, reason='finish_pending', finish_run_id=slot['run_id'])
-            break
-    return stopped
+    # An unusable result occupies its own slot. Other runners can use spare capacity.
+    if len(occupied) >= task['execution']['max_runners']:
+        return stopped
+    return None
 
 
 def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None, used=()):
@@ -176,7 +174,7 @@ def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None,
     for task_id in task_ids:
         task, active = runtime.load_task(snapshot, task_id)
         interface = interfaces.declaration(task)
-        stopped = stopped_decision(store, snapshot, task_id, active)
+        stopped = stopped_decision(store, snapshot, task_id, task, active)
         if stopped:
             # Recovery belongs to the original inputs. Other tasks can still
             # be planned when a stopped executor left unusable evidence.
@@ -300,8 +298,8 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
         for index in range(limit):
             participant = task_ids[0]
             snapshot = store.snapshot()
-            active = runtime.load_task(snapshot, participant)[1]
-            if stopped_decision(store, snapshot, participant, active):
+            task, active = runtime.load_task(snapshot, participant)
+            if stopped_decision(store, snapshot, participant, task, active):
                 # Complete the original inputs before admitting newly arrived notices.
                 delivery = dict(delivered=0, blocked=[], needs_attention=False)
             else:

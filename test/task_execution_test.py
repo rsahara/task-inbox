@@ -456,6 +456,21 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(decision['reason'], result['reason'])
         self.assertEqual(execution.plan(self.sb, ['a'])['decisions'][0]['reason'], 'busy')
 
+    def test_stopped_executor_does_not_block_another_runner_using_a_free_slot(self):
+        self.add(max_runners=2, interface=declaration('manual'))
+        signals.enable(self.sa, 'signals')
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        working_program = self.worker.read_bytes()
+        self.script('import sys\nsys.exit(7)\n')
+        first = self.execute('original', force=True)
+        self.assertEqual(first['reason'], 'executor_failed_or_interrupted')
+        original = first['steps'][0]['run_id']
+        self.worker.write_bytes(working_program)
+        second = execution.execute(self.sa, 'another-invocation', ['t'], 'second-runner', str(self.worker), force=True)
+        self.assertEqual(second['steps'][0]['outcome'], 'succeeded')
+        self.assertNotEqual(second['steps'][0]['run_id'], original)
+        self.assertEqual(runtime.load_run(self.sb.snapshot(), 't', original)[2]['status'], 'running')
+
     def test_unrecognized_input_can_be_corrected_before_the_original_finish_is_sent(self):
         self.setup_tasks()
         main_io.migrate(self.sa, 'main-inbox', drained=True)
