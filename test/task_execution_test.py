@@ -154,6 +154,55 @@ class ExecutionTest(fixtures.RuntimeCase):
         runtime.edit_task(self.sa, 'pause', 't', 1, status='paused')
         self.assertEqual(execution.plan(self.sb, ['t'])['decisions'][0]['reason'], 'paused')
 
+    def test_concurrent_finisher_can_close_between_selection_and_replay(self):
+        self.setup_tasks()
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        with patch.object(runtime, 'publish', side_effect=TaskError('finish interrupted')), self.assertRaisesRegex(TaskError, 'interrupted'):
+            self.execute('original')
+        select = execution.select
+        stopped_result = execution.stopped_result
+        selected = False
+        def follow_selection(*args, **kwargs):
+            nonlocal selected
+            choice = select(*args, **kwargs)
+            selected = args[1] == 'first' and choice.get('finish_only', False)
+            return choice
+        def finish_concurrently(*args):
+            nonlocal selected
+            path = stopped_result(*args)
+            if selected:
+                selected = False
+                self.assertFalse(self.execute('second')['needs_attention'])
+            return path
+        with patch.object(execution, 'select', side_effect=follow_selection), patch.object(
+                execution, 'stopped_result', side_effect=finish_concurrently), patch.object(
+                lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            result = self.execute('first')
+        self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
+        self.assertFalse(result['needs_attention'])
+
+    def test_concurrent_rebased_finish_is_the_same_operation(self):
+        self.setup_tasks()
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        publish = runtime.publish
+        first = True
+        def race(store, operation_id, task_id, run_id, **kwargs):
+            nonlocal first
+            if not first:
+                return publish(store, operation_id, task_id, run_id, **kwargs)
+            first = False
+            with patch.object(store, 'push', return_value=None):
+                saved = publish(store, operation_id, task_id, run_id, **kwargs)
+            self.assertFalse(self.execute('second')['needs_attention'])
+            self.assertFalse(store.contains(store.snapshot().commit, saved['authority_commit']))
+            return saved
+        with patch.object(runtime, 'publish', side_effect=race):
+            result = self.execute('first')
+        self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
+        self.assertFalse(result['needs_attention'])
+
     def test_recovery_superseding_an_unaccepted_finish_reports_the_actual_outcome(self):
         self.setup_tasks()
         main_io.migrate(self.sa, 'main-inbox', drained=True)

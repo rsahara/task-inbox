@@ -289,8 +289,8 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                     reason, attention = 'task_not_succeeded', True
                     break
                 continue
-            runtime.check(store, task_id, run_id)
             if not choice.get('finish_only'):
+                runtime.check(store, task_id, run_id)
                 directory = store.local / 'executions' / digest(execution_id) / str(index)
                 context_path, result_path = directory / 'context.json', directory / 'result.json'
                 marker = runtime.local_state(store, task_id, run_id).with_suffix('.execution.json')
@@ -330,7 +330,13 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
         snapshot = store.snapshot()
         if finish and not store.contains(snapshot.commit, saved['authority_commit']):
             observed = runtime.load_run(snapshot, task_id, run_id)[2]
-            if observed['status'] == 'running':
+            receipt_path = CONTROL + '/operations/' + finish_id + '.json'
+            if observed['status'] != 'running' and snapshot.metadata(receipt_path):
+                # Another caller accepted this same finish at a newer main.
+                # Replaying validates the request and returns its durable result.
+                saved = finish()
+                steps[-1]['outcome'] = saved['status']
+            elif observed['status'] == 'running':
                 saved = finish()
                 snapshot = store.snapshot()
                 if not store.contains(snapshot.commit, saved['authority_commit']):
