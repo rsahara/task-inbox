@@ -155,7 +155,9 @@ class StoreTest(RuntimeCase):
         missing_gitlink = '1' * len(base)
         changes = {'dir': None, 'dir/日本語': ('100755', 'blob', blob),
                    'submodule': ('160000', 'commit', missing_gitlink)}
-        candidate = self.sa.commit(base, changes, 'Retained snapshot', previous=previous)
+        with patch.dict(os.environ, GIT_AUTHOR_DATE='@0 +0000', GIT_COMMITTER_DATE='@1 +0000'):
+            candidate = self.sa.commit(base, changes, 'Retained snapshot', previous=previous)
+        self.assertEqual(self.git(self.a, 'show', '-s', '--format=%at/%ct', candidate), '0/1')
         self.assertEqual(self.git(self.a, 'rev-list', '--parents', '-n', '1', candidate).split(),
                          [candidate, base, previous])
         snapshot = Snapshot(self.sa, candidate)

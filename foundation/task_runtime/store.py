@@ -416,7 +416,7 @@ class Store:
                 key = f"GIT_{role}"
                 name, _, identity_tail = git(self.repo, "var", key + "_IDENT").rpartition(" <")
                 email, _, date = identity_tail.partition("> ")
-                env.update({key + "_NAME": name, key + "_EMAIL": email, key + "_DATE": date})
+                env.update({key + "_NAME": name, key + "_EMAIL": email, key + "_DATE": "@" + date})
             local("commit", "--quiet", "--allow-empty", "--allow-empty-message", "--no-status",
                   "--no-gpg-sign", "--no-verbose", "--cleanup=verbatim", "-F", "-", input=message + "\n")
             return local("rev-parse", "--verify", "HEAD")
