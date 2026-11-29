@@ -107,6 +107,35 @@ class SignalTest(RuntimeCase):
         message, = task_io.pending(self.sb, 'viewer')['messages']
         self.assertEqual(message['payload']['task_id'], 'late-source')
 
+    def test_replay_delivers_from_the_snapshot_that_first_observes_its_receipt(self):
+        self.add('late-source')
+        self.start('run', task='late-source')
+        self.prepare('run', task='late-source')
+        signals.put(self.sa, 'late-source', 'run', value(task_id='late-source'))
+        send = self.sa.push
+        delayed = []
+        def delay_main(ref, candidate, expected, **options):
+            if ref == self.sa.ref:
+                delayed.append((ref, candidate, expected))
+                return
+            return send(ref, candidate, expected, **options)
+        with patch.object(self.sa, 'push', side_effect=delay_main):
+            first = runtime.publish(self.sa, 'save', 'late-source', 'run')
+        self.assertEqual(len(delayed), 1)
+        transact = self.sa.transact
+        def accept_before_receipt_lookup(*args, **options):
+            send(*delayed.pop())
+            signals.subscribe(self.sb, 'subscribe-late', 'late-source', 'viewer')
+            return transact(*args, **options)
+        with patch.object(self.sa, 'transact', side_effect=accept_before_receipt_lookup), patch.object(
+                self.sa, 'snapshot', wraps=self.sa.snapshot) as reads:
+            replay = runtime.publish(self.sa, 'save', 'late-source', 'run')
+        self.assertEqual(reads.call_count, 1)
+        self.assertEqual(replay['authority_commit'], first['authority_commit'])
+        self.assertEqual(replay['notifications']['delivered'], 1)
+        message, = task_io.pending(self.sb, 'viewer')['messages']
+        self.assertEqual(message['payload']['task_id'], 'late-source')
+
     def test_legacy_inbox_read_failure_after_one_delivery_can_resume(self):
         from task_runtime.store import GitFailure
         self.prepared()
