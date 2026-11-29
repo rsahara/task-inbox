@@ -833,7 +833,9 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             changes[root(task_id, snapshot) + "/runtime.json"] = encode(runtime)
             changes[run_path(task_id, run_id, snapshot) + "/run.json"] = encode(run)
             return changes, run
-        return store.transact(operation_id, request, apply, accept_push=True, include_commit=True), snapshot
+        # Notify subscribers from the main used by this transaction. A replay
+        # can find its receipt and newly added subscriptions on the same read.
+        return store.transact(operation_id, request, apply, accept_push=True, include_commit=True, with_snapshot=True)
 
 
 def validate_heartbeat(run, state):
