@@ -174,9 +174,10 @@ def send(store, operation_id, task_id, message_id, kind, payload, *, authority=N
     from . import main_io
     if main_io.enabled(authority):
         result = store.transact(operation_id, dict(kind='io-send', task_id=task_id, message=message),
-            lambda snapshot: (main_io.append(snapshot, task_id, message), message))
+            lambda snapshot: (main_io.append(snapshot, task_id, message), message), accept_push=True, include_commit=True)
+        commit = result.pop('authority_commit')
         return dict(result, message_id=message_id, task_id=task_id, ref=store.ref,
-                    commit=store.snapshot().commit, message_sha256=digest(message), accepted=True,
+                    commit=commit, message_sha256=digest(message), accepted=True,
                     delivery_status='pending')
     stream = IOStore(store, task_id)
     stream.ensure()
@@ -186,9 +187,8 @@ def send(store, operation_id, task_id, message_id, kind, payload, *, authority=N
         if prior and prior != message:
             raise MessageConflict('Message ID already used with different content')
         return ({path: encode(message)} if not prior else {}), message
-    stream.transact(operation_id, dict(kind='io-send', message=message), apply)
-    snapshot = stream.snapshot()
-    return dict(message_id=message_id, task_id=task_id, ref=stream.ref, commit=snapshot.commit,
+    result = stream.transact(operation_id, dict(kind='io-send', message=message), apply, accept_push=True, include_commit=True)
+    return dict(message_id=message_id, task_id=task_id, ref=stream.ref, commit=result['authority_commit'],
                 message_sha256=digest(message), accepted=True, delivery_status='pending')
 
 
@@ -323,7 +323,7 @@ def complete(store, operation_id, task_id, run_id, message_id, value, *, authori
             path = receipt_path(task_id, message_id, snapshot)
             import json
             return changes, json.loads(changes[path]) if path in changes else snapshot.json(path)
-        return store.transact(operation_id, request, accept)
+        return store.transact(operation_id, request, accept, accept_push=True)
     try:
         return _complete(store, operation_id, task_id, run_id, message_id, value)
     except TaskError as error:
@@ -402,7 +402,7 @@ def heartbeat(store, run, progress, operation_id, *, config=None):
         state = runtime.heartbeat_state(run, prior, progress)
         return {'state.json': encode(state)}, state
     value = stream.transact(operation_id or uuid.uuid4().hex, dict(kind='io-heartbeat', progress=progress),
-                            apply, retry_unconfirmed=True)
+                            apply, retry_unconfirmed=True, accept_push=True)
     runtime.check(store, run['task_id'], run['run_id'])
     return value
 

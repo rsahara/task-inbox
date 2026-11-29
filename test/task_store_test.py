@@ -199,6 +199,12 @@ class StoreTest(RuntimeCase):
         self.assertEqual(attempts[0], attempts[1])
         self.assertEqual(self.sb.fetch(), attempts[0][1])
 
+    def test_grant_requires_a_durable_receipt_before_returning_to_its_caller(self):
+        with patch.object(self.sa, 'push', return_value=''), patch('task_runtime.store.time.sleep'):
+            with self.assertRaisesRegex(TaskError, 'readback failed'):
+                self.sa.transact('grant', {'kind': 'grant'}, lambda snap: ({}, {'granted': True}))
+        self.assertIsNone(self.sb.snapshot().metadata(CONTROL + '/operations/grant.json'))
+
     def test_exhausted_ambiguous_push_keeps_original_request_pending(self):
         error = GitFailure('fixture lost response', {'definite_rejection': False})
         with patch.object(self.sa, 'push', side_effect=error) as sent, patch('task_runtime.store.time.sleep'):

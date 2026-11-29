@@ -202,7 +202,7 @@ def collect_local(store, run):
                 raise TaskError("Local work branch changed; retained")
             if "branch " + run["work_ref"] in git(store.repo, "worktree", "list", "--porcelain").splitlines():
                 raise TaskError("Local work branch is still checked out")
-            if run.get('main_inbox_protocol'):
+            if run.get('main_inbox_protocol') and not registered:
                 preserve_work_history(store, run)
             git(store.repo, "update-ref", "-d", run["work_ref"], expected_head)
         if run.get('main_inbox_protocol'):
@@ -232,7 +232,9 @@ def preserve_work_history(store, run):
     actual = store.remote_tip(ref)
     if actual is None:
         store.push(ref, head, None)
-    elif actual != head:
+        # The next step can delete the workspace and its recovery records.
+        actual = store.remote_tip(ref)
+    if actual != head:
         raise TaskError('Worker history preservation is unconfirmed; retain the workspace')
 
 

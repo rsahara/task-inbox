@@ -335,8 +335,10 @@ another operation is never silently substituted. If main has advanced from the
 candidate's base without its receipt or candidate in history, its old conditional
 push can no longer succeed: the same request is revalidated against current main.
 Prepared publication output remains fixed. A successful conditional push
-completes the operation immediately. Publish and finish return `authority_commit`,
-a local commit containing the accepted receipt. A later invocation with the
+completes output and inbox publication immediately. Publish and finish return
+`authority_commit`, the original commit containing the accepted receipt.
+Execution grants and deletion of recovery evidence require an authoritative
+record before a caller can act on them. A later invocation with the
 same operation ID checks the authority branch. If its receipt is missing,
 it retries the original request under the same conditional-write rules.
 The branch must not be force-rewritten, and

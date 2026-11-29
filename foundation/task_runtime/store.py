@@ -179,6 +179,15 @@ class Snapshot:
     def metadata(self, path, default=None):
         return self.metadata_snapshot(path).json(path, default)
 
+    def introduced_at(self, path):
+        """Find the original publication even after its receipt was retired."""
+        self.store.require_history()
+        commit = git(self.store.repo, "log", "--full-history", "--no-merges", "-1", "--diff-filter=A",
+                     "--format=%H", self.commit, "--", ":(literal)" + safe_path(path))
+        if not commit:
+            raise TaskError("Cannot locate the original operation receipt")
+        return commit
+
     def content_hash(self, prefix):
         return digest({p: v for p, v in self.entries.items() if p.startswith(prefix)})
 
@@ -369,7 +378,7 @@ class Store:
         return self.transport.push(ref, candidate, expected)
 
     def transact(self, operation_id, request, apply, *, initialize=False, attempt_ref=None, retry_unconfirmed=False,
-                 include_commit=False):
+                 accept_push=False, include_commit=False):
         from . import leases
         from .transport import TransportError
         identity(operation_id, "operation ID")
@@ -403,7 +412,7 @@ class Store:
                 if receipt:
                     if receipt["request_hash"] != fingerprint:
                         raise TaskError("Operation ID was already used for another request")
-                    return confirmed_result(state, receipt, tip)
+                    return confirmed_result(state, receipt, snapshot.introduced_at(receipt_path) if include_commit else tip)
                 # Multi-ref operations reserve their public identity before
                 # writing a candidate elsewhere. Every authority mutation must
                 # honor that binding, including after receipt retirement/GC.
@@ -474,11 +483,12 @@ class Store:
                         try:
                             self.push(attempt_ref, candidate, None)
                         except (GitFailure, TransportError):
-                            frozen = self.fetch(attempt_ref, missing=True)
-                            if not frozen:
-                                raise TaskError("Renewal reservation is unknown; retry the same operation ID")
-                            if frozen != candidate:
-                                continue
+                            pass
+                        frozen = self.fetch(attempt_ref, missing=True)
+                        if not frozen:
+                            raise TaskError("Renewal reservation is unknown; retry the same operation ID")
+                        if frozen != candidate:
+                            continue
                     state["pending"] = {"expected": tip, "candidate": candidate}
                     if guard:
                         state["pending"]["guard"] = guard
@@ -518,5 +528,19 @@ class Store:
                         time.sleep(min(0.02 * (attempt + 1), 0.15))
                         continue
                     raise TaskError("Push outcome is unknown; retry operation " + operation_id) from None
-                return confirmed_result(state, receipt, candidate)
+                if accept_push:
+                    # Return the same JSON types as a later receipt replay.
+                    return confirmed_result(state, json.loads(encode(receipt)), candidate)
+                # Some callers use this result as a grant to launch a process,
+                # perform an external action, or delete the only recovery ref.
+                # Establish their durable receipt before handing out that right.
+                confirmed = Snapshot(self, self.fetch())
+                found = confirmed.metadata(receipt_path)
+                if (not found and attempt < 7 and (tip is None or self.contains(confirmed.commit, tip))
+                        and not self.contains(confirmed.commit, candidate)):
+                    time.sleep(min(0.02 * (attempt + 1), 0.15))
+                    continue
+                if not found or found["request_hash"] != fingerprint or not self.contains(confirmed.commit, candidate):
+                    raise TaskError("Publication readback failed; retain operation " + operation_id)
+                return confirmed_result(state, found, candidate)
             raise TaskError("Concurrent updates exceeded retry limit; retry operation " + operation_id)

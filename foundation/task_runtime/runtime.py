@@ -236,7 +236,7 @@ def add_task(store, operation_id, *, title, task_id=None, body="", max_runners=1
         changes.update({path + "/task.json": encode(task), path + "/task.md": body.encode(),
                         path + "/runtime.json": encode(runtime)})
         return changes, task
-    return store.transact(operation_id, request, apply)
+    return store.transact(operation_id, request, apply, accept_push=True)
 
 
 def list_tasks(store, include_archived=False):
@@ -664,11 +664,13 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
         authority_inbox = main_io.enabled(snapshot)
         if input_results is not None and not authority_inbox:
             raise TaskError('Bundled input results require main inbox storage')
-        receipt = snapshot.metadata(CONTROL + "/operations/" + operation_id + ".json")
+        receipt_path = CONTROL + "/operations/" + operation_id + ".json"
+        receipt = snapshot.metadata(receipt_path)
         if receipt:
             if receipt["request_hash"] != digest(request):
                 raise TaskError("Operation ID was already used for another request")
-            return dict(receipt["result"], operation_id=operation_id, committed=True, authority_commit=snapshot.commit)
+            return dict(receipt["result"], operation_id=operation_id, committed=True,
+                        authority_commit=snapshot.introduced_at(receipt_path))
         if operation_path.exists():
             preparation = json.loads(operation_path.read_text())
             if preparation["request_hash"] != digest(request):
@@ -832,7 +834,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             changes[root(task_id, snapshot) + "/runtime.json"] = encode(runtime)
             changes[run_path(task_id, run_id, snapshot) + "/run.json"] = encode(run)
             return changes, run
-        return store.transact(operation_id, request, apply, include_commit=True)
+        return store.transact(operation_id, request, apply, accept_push=True, include_commit=True)
 
 
 def validate_heartbeat(run, state):
