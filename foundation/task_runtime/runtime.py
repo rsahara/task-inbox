@@ -297,7 +297,7 @@ def edit_task(store, operation_id, task_id, expected_revision, *, title=None, bo
         if body is not None:
             changes[root(task_id, snapshot) + "/task.md"] = body.encode()
         return changes, task
-    return store.transact(operation_id, request, apply)
+    return store.transact(operation_id, request, apply, accept_push=True)
 
 
 def start(store, operation_id, task_id, runner_id, *, run_id=None, machine_id=None, item_key=None,

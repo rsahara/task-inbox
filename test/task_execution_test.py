@@ -101,6 +101,22 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(result['next']['decisions'][0]['reason'], 'inbox_empty')
         self.assertFalse(result['needs_attention'])
 
+    def test_recovery_superseding_an_unaccepted_finish_reports_the_actual_outcome(self):
+        self.setup_tasks()
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        publish = runtime.publish
+        def lose_finish(store, operation_id, task_id, run_id, **kwargs):
+            with patch.object(store, 'push', return_value=None):
+                saved = publish(store, operation_id, task_id, run_id, **kwargs)
+            runtime.recover(self.sb, 'stop', task_id, run_id, stopped=True, settled=True,
+                            evidence='fixture:process exited and finish not accepted')
+            return saved
+        with patch.object(runtime, 'publish', side_effect=lose_finish):
+            result = self.execute()
+        self.assertEqual(result['steps'][0]['outcome'], 'lost')
+        self.assertTrue(result['needs_attention'])
+
     def test_saved_selection_bounds_start_for_a_stable_caller_id_from_another_clone(self):
         self.setup_tasks(); self.send()
         with patch.object(runtime, 'start', side_effect=TaskError('Interrupted before admission')), \

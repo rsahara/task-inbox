@@ -279,15 +279,16 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
         # gap remain durable and are visible to this caller or its next trigger.
         delivery = signals.sync(store)
         snapshot = store.snapshot()
-        def still_owned(authority):
-            slots = runtime.load_task(authority, task_id)[1]['slots']
-            return slots.get(str(current['slot_id']), {}).get('run_id') == run_id
-        if finish and still_owned(snapshot):
-            # The normal pending-work check found our original slot still held.
-            finish()
-            snapshot = store.snapshot()
-            if still_owned(snapshot):
-                raise TaskError('Finish is still pending; retry execution ' + execution_id)
+        if finish and not store.contains(snapshot.commit, saved['authority_commit']):
+            observed = runtime.load_run(snapshot, task_id, run_id)[2]
+            if observed['status'] == 'running':
+                saved = finish()
+                snapshot = store.snapshot()
+                if not store.contains(snapshot.commit, saved['authority_commit']):
+                    raise TaskError('Finish is still pending; retry execution ' + execution_id)
+            else:
+                steps[-1]['outcome'] = observed['status']
+                reason, attention = 'finish_superseded', True
         remaining = plan(store, task_ids, condition_adapter=checker, used=used, snapshot=snapshot)
         return dict(protocol=PROTOCOL, execution_id=execution_id, steps=steps, reason=reason,
                     needs_attention=attention or delivery['needs_attention'], notifications=delivery,
