@@ -336,12 +336,12 @@ candidate's base without its receipt or candidate in history, its old conditiona
 push can no longer succeed: the same request is revalidated against current main.
 Prepared publication output remains fixed. A successful conditional push
 completes output and inbox publication immediately. Publish and finish return
-`authority_commit`, the original commit containing the accepted receipt.
+`authority_commit`, the commit sent for the operation. A replay of a saved receipt
+returns the commit that introduced it.
 Task registration, changes to admission policy, execution grants, separate input acknowledgements, and deletion of recovery
 evidence require an authoritative record before a caller can act on them.
-The executor's normal pending-work check can retry its original finish if the
-same run still holds its slot. A new execution on the owning checkout can finish
-the same stopped worker from its saved result. For a one-time inbox send, the
+A caller can retry a stopped generic `execute` invocation on the owning checkout
+with the original execution ID. For a one-time inbox send, the
 sender can submit the original message and operation ID again. A consumer can
 only process inputs visible to its checkout. Retrying an operation checks the
 authority branch. If its receipt is missing,

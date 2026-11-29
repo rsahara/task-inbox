@@ -327,10 +327,7 @@ def start(store, operation_id, task_id, runner_id, *, run_id=None, machine_id=No
         from . import completion
         request['completion_contract'] = completion.contract(completion_contract)
     from . import maintenance, signals
-    # The execute entrypoint synchronized notifications when it selected this
-    # work. A replay of that selection must keep its original admission.
-    if admission_check is None:
-        signals.startup_sync(store, task_id)
+    signals.startup_sync(store, task_id)
     maintenance.maintain(store, task_id)
     # A normal scheduled admission can reclaim eligible expired leases from
     # remote state alone. A replay only reads its historical receipt: it must
@@ -641,12 +638,12 @@ def publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", d
     return dict(result, notifications=delivery)
 
 
-def publication_request(task_id, run_id, *, outcome=None, summary="", discard_output=False,
-                        completion_record=None, input_results=None):
+def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", discard_output=False, completion_record=None, input_results=None):
     if outcome not in (None, "succeeded", "failed", "cancelled"):
         raise TaskError("Invalid run outcome")
     if discard_output and outcome not in ("failed", "cancelled"):
         raise TaskError("Only failed or cancelled runs can finish without adopting their output")
+    state_path = local_state(store, task_id, run_id)
     request = dict(kind="run-finish" if outcome else "run-publish", task_id=task_id,
                    run_id=run_id, outcome=outcome, summary=summary, discard_output=discard_output)
     if input_results is not None:
@@ -657,35 +654,6 @@ def publication_request(task_id, run_id, *, outcome=None, summary="", discard_ou
         if not outcome:
             raise TaskError('Completion evidence can be supplied only with finish')
         request['completion'] = completion_record
-    return request
-
-
-def prepared_publication(store, operation_path, request, snapshot):
-    if not operation_path.is_file():
-        return None
-    saved = json.loads(operation_path.read_text())
-    if saved['request_hash'] != digest(request):
-        raise TaskError('Operation ID was already used for another publication')
-    from . import main_io, signals
-    if request.get('outcome') == 'succeeded' and main_io.enabled(snapshot):
-        run = load_run(snapshot, request['task_id'], request['run_id'])[2]
-        source = Snapshot(store, saved['source_head'])
-        try:
-            signals.check_output_evidence(store, run, saved.get('local_confirmation', {}),
-                                          source=source, touched=saved['touched'])
-        except (TaskError, ValueError):
-            # Older versions froze invalid output before creating a push candidate.
-            # The operation journal is written before any authority push.
-            if (store.local / 'operations' / operation_path.name).exists():
-                raise
-            return None
-    return saved
-
-
-def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", discard_output=False, completion_record=None, input_results=None):
-    request = publication_request(task_id, run_id, outcome=outcome, summary=summary, discard_output=discard_output,
-                                  completion_record=completion_record, input_results=input_results)
-    state_path = local_state(store, task_id, run_id)
     # Replays must reconcile the original candidate even after termination or
     # workspace removal; never regenerate the requested operation's source.
     operation_path = store.local / "publications" / (identity(operation_id) + ".json")
@@ -702,8 +670,10 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 raise TaskError("Operation ID was already used for another request")
             return dict(receipt["result"], operation_id=operation_id, committed=True,
                         authority_commit=snapshot.introduced_at(receipt_path)), snapshot
-        preparation = prepared_publication(store, operation_path, request, snapshot)
-        if preparation is not None:
+        if operation_path.exists():
+            preparation = json.loads(operation_path.read_text())
+            if preparation["request_hash"] != digest(request):
+                raise TaskError("Operation ID was already used for another publication")
             if preparation["has_checkpoint"]:
                 store.fetch(preparation["work_ref"])
             source = Snapshot(store, preparation["source_head"])
@@ -713,18 +683,14 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             workspace_evidence_id = None
             if outcome:
                 from . import completion
-                completion.finish(run, outcome, completion_record)
-                if input_results is not None:
-                    # A rejected input must not freeze an operation that has never been sent.
-                    main_io.complete_changes(snapshot, task_id, run, input_results)
+                if completion_record is not None:
+                    completion.update(run, completion_record)
+                completion.require_terminal(run, outcome)
             if state_path.exists() and not discard_output:
                 state = json.loads(state_path.read_text())
                 workspace_evidence_id = state.get('workspace_evidence_id')
                 source, touched = source_snapshot(store, task_id, run_id, state, run,
                                                   include_signals=outcome == 'succeeded', snapshot=snapshot)
-                if authority_inbox and outcome == 'succeeded':
-                    from . import signals
-                    signals.check_output_evidence(store, run, state, source=source, touched=touched)
                 if not authority_inbox:
                     previous_work_ref = checkpoint_ref(store, run["work_ref"], source.commit)
             else:
@@ -797,7 +763,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 signals.publication(snapshot, run, source, preparation["touched"], operation_id)
             if authority_inbox:
                 from . import signals
-                notifications, count = signals.finish_changes(store, snapshot, run, outcome, changes,
+                notifications, count = signals.finish_changes(store, snapshot, source, run, outcome, changes,
                     preparation.get('local_confirmation', {}))
                 changes.update(notifications)
                 run['notifications_saved'] = count
@@ -827,7 +793,9 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
             run["last_publication_at"] = now()
             if outcome:
                 from . import completion
-                completion.finish(run, outcome, completion_record)
+                if completion_record is not None:
+                    completion.update(run, completion_record)
+                completion.require_terminal(run, outcome)
                 run.update(status=outcome, finished_at=now(), summary=summary)
                 release_slot(runtime, run)
                 if snapshot.json(CONTROL + '/config.json')['schema_version'] < 9:

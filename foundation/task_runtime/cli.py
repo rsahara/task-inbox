@@ -206,7 +206,7 @@ def dispatch(args):
 
 def dispatch_operation(args, store, operation, io_snapshot):
     if args.command == 'execute' and args.check:
-        return execution.plan(store, args.task, condition_adapter=args.condition_adapter, force=args.force, runner=args.runner)
+        return execution.plan(store, args.task, condition_adapter=args.condition_adapter, force=args.force)
     if args.command == 'run' and args.action == 'heartbeat' and operation is None:
         return runtime.heartbeat(store, args.task, args.run_id, progress=args.progress,
                                  on_new_operation=report_operation)

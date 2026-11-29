@@ -2,7 +2,7 @@
 import copy
 from .store import TaskError, digest, encode, identity
 
-STATES = ('succeeded', 'failed', 'unknown', 'not_started')
+STATES = {'succeeded', 'failed', 'unknown', 'not_started'}
 KEYS = ('repository_id', 'task_id', 'run_id', 'generation')
 
 
@@ -48,13 +48,6 @@ def require_terminal(run, outcome=None):
     if outcome and value['status'] != outcome:
         raise TaskError('Runtime outcome differs from the verified business result')
     return value
-
-
-def finish(run, outcome, evidence):
-    """Apply the supplied evidence, or use the business result already recorded."""
-    if evidence is not None:
-        update(run, evidence)
-    return require_terminal(run, outcome)
 
 
 def record(store, operation_id, task_id, run_id, value):

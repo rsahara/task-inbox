@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import task_runtime_test as fixtures
 import task_lease_test as shared
-from task_runtime import execution, git_support, interfaces, leases, lifecycle, main_io, maintenance, runtime, signals, task_io
+from task_runtime import execution, git_support, interfaces, leases, lifecycle, maintenance, runtime, signals, task_io
 from task_runtime.store import CONTROL, GitFailure, TaskError, atomic_json, digest
 
 
@@ -49,6 +49,37 @@ class ExecutionTest(fixtures.RuntimeCase):
         path.chmod(0o700)
         return str(path)
 
+    def test_pause_requires_durable_admission_control(self):
+        self.setup_tasks()
+        self.send()
+        with patch.object(self.sa, 'push', return_value=None), patch('time.sleep'), self.assertRaisesRegex(TaskError, 'readback failed'):
+            runtime.edit_task(self.sa, 'pause', 't', 1, status='paused')
+        self.assertEqual(runtime.load_task(self.sb.snapshot(), 't')[0]['status'], 'open')
+        runtime.edit_task(self.sa, 'pause', 't', 1, status='paused')
+        self.assertEqual(execution.plan(self.sb, ['t'])['decisions'][0]['reason'], 'paused')
+
+    def test_unaccepted_finish_retries_with_the_original_execution_id(self):
+        from task_runtime import main_io
+
+        self.setup_tasks()
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        push = self.sa.push
+        def miss_finish(ref, candidate, expected, **kwargs):
+            if ref == self.sa.ref and candidate:
+                subject = self.git(self.a, 'show', '-s', '--format=%s', candidate)
+                if subject.startswith('Task operation run-finish '):
+                    return
+            return push(ref, candidate, expected, **kwargs)
+        with patch.object(lifecycle, 'execute', wraps=lifecycle.execute) as launch:
+            with patch.object(self.sa, 'push', side_effect=miss_finish), self.assertRaisesRegex(TaskError, 'retain the execution ID'):
+                self.execute('original')
+            run, = runtime.list_runs(self.sb.snapshot(), 't')
+            self.assertEqual(run['status'], 'running')
+            self.assertEqual(self.execute('other')['steps'], [])
+            self.assertEqual(self.execute('original')['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
+            launch.assert_called_once()
+
     def test_interface_edit_is_revisioned_and_old_tasks_are_manual(self):
         self.add()
         self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'manual_only')
@@ -80,238 +111,6 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(self.execute(store=self.sb)['steps'], result['steps'])
         with self.assertRaisesRegex(TaskError, 'another request'):
             self.execute(force=True)
-
-    def test_completed_step_survives_a_network_failure_during_next_work_planning(self):
-        self.setup_tasks()
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.send()
-        publish, snapshot = runtime.publish, self.sa.snapshot
-        published = False
-
-        def finish(*args, **kwargs):
-            nonlocal published
-            result = publish(*args, **kwargs)
-            published = True
-            return result
-
-        def unavailable():
-            if published:
-                raise GitFailure('next work unavailable', {'operation': 'fetch', 'definite_rejection': False})
-            return snapshot()
-
-        with patch.object(runtime, 'publish', side_effect=finish), patch.object(self.sa, 'snapshot', side_effect=unavailable):
-            result = self.execute()
-        self.assertFalse(result['needs_attention'])
-        self.assertTrue(result['next']['pending'])
-        self.assertIsNone(result['next']['commit'])
-        run, = runtime.list_runs(self.sb.snapshot(), 't')
-        self.assertEqual((result['steps'][0]['outcome'], run['status']), ('succeeded', 'succeeded'))
-        with patch.object(execution, 'plan', side_effect=TaskError('condition adapter unavailable')), patch.object(
-                lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            replay = self.execute()
-        self.assertTrue(replay['next']['pending'])
-        self.assertEqual(replay['steps'], result['steps'])
-
-    def test_next_trigger_retries_one_missing_finish_without_relaunch(self):
-        self.setup_tasks()
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.send()
-        push = self.sa.push
-        sent = []
-        def miss_finish(ref, candidate, expected, **kwargs):
-            if ref == self.sa.ref and candidate and self.git(self.a, 'show', '-s', '--format=%s', candidate).startswith('Task operation run-finish '):
-                sent.append(candidate)
-                return
-            return push(ref, candidate, expected, **kwargs)
-        with patch.object(lifecycle, 'execute', wraps=lifecycle.execute) as launch:
-            with patch.object(self.sa, 'push', side_effect=miss_finish):
-                first = self.execute('first')
-            self.assertEqual(len(sent), 1)
-            self.assertEqual(first['steps'][0]['outcome'], 'succeeded')
-            self.assertEqual(first['pending_tasks'], ['t'])
-            self.assertFalse(first['needs_attention'])
-            self.assertEqual(execution.plan(self.sb, ['t'])['decisions'][0]['reason'], 'busy')
-            choice = execution.plan(self.sa, ['t'])['decisions'][0]
-            self.assertEqual(choice['reason'], 'finish_pending')
-            path = execution.stopped_result(self.sa, self.sa.snapshot(), 't', choice['finish_run_id'])
-            original = json.loads(path.read_text())
-            atomic_json(path, dict(original, summary='different request'))
-            self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'invalid_executor_result')
-            atomic_json(path, original)
-            result = self.execute('new-trigger')
-        launch.assert_called_once()
-        self.assertEqual(result['steps'], [dict(task_id='t', run_id=choice['finish_run_id'], outcome='succeeded')])
-        self.assertEqual(result['next']['decisions'][0]['reason'], 'inbox_empty')
-
-    def test_pending_finish_uses_its_original_result_before_inspecting_new_input(self):
-        self.setup_tasks('t', 'other')
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.send()
-        with patch.object(runtime, 'publish', side_effect=TaskError('finish interrupted')), self.assertRaisesRegex(TaskError, 'interrupted'):
-            self.execute('original', completion_contracts={'t': {'required': ['git'], 'context': {}}})
-        choice = execution.plan(self.sa, ['t'])['decisions'][0]
-        run_id = choice['finish_run_id']
-        path = execution.stopped_result(self.sa, self.sa.snapshot(), 't', run_id)
-        valid = path.read_bytes()
-        wrong = json.loads(valid)
-        wrong['task_id'] = 'another-task'
-        path.write_text(json.dumps(wrong))
-        self.send(task='other', mid='two')
-        def readiness():
-            return [(item['ready'], item['reason']) for item in execution.plan(self.sa, ['t', 'other'])['decisions']]
-        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
-        path.unlink()
-        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
-        with self.assertRaisesRegex(execution.InvalidExecutorResult, 'missing or invalid'):
-            self.execute('next-trigger')
-        malformed = json.loads(valid)
-        malformed['completion']['steps']['git']['status'] = []
-        path.write_text(json.dumps(malformed))
-        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
-        missing = json.loads(valid)
-        missing.pop('completion')
-        path.write_text(json.dumps(missing))
-        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
-        path.write_text(json.dumps(dict(json.loads(valid), input_results={'absent': {'status': 'succeeded'}})))
-        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
-        invalid_text = {'one': {'status': 'succeeded', 'detail': chr(0xD800)}}
-        path.write_text(json.dumps(dict(json.loads(valid), input_results=invalid_text)))
-        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
-        path.write_bytes(valid)
-        marker = runtime.local_state(self.sa, 't', run_id).with_suffix('.execution.json')
-        original_marker = marker.read_bytes()
-        for invalid_marker in ('[]', '{'):
-            marker.write_text(invalid_marker)
-            self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
-        marker.write_bytes(original_marker)
-        state = runtime.local_state(self.sa, 't', run_id)
-        original_state = state.read_bytes()
-        state.unlink()
-        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
-        with self.assertRaisesRegex(execution.InvalidExecutorResult, 'missing or invalid'):
-            self.execute('next-trigger')
-        state.write_bytes(original_state)
-        read_inputs = execution.inputs
-        def break_later_inputs(store, snapshot, task_id, interface):
-            if runtime.load_run(snapshot, task_id, run_id)[2]['status'] == 'running':
-                raise TaskError('invalid later input')
-            return read_inputs(store, snapshot, task_id, interface)
-        with patch.object(execution, 'inputs', side_effect=break_later_inputs), patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            self.assertEqual(self.execute('next-trigger')['steps'][0]['outcome'], 'succeeded')
-
-    def test_pause_requires_durable_admission_control(self):
-        self.setup_tasks()
-        self.send()
-        with patch.object(self.sa, 'push', return_value=None), patch('time.sleep'), self.assertRaisesRegex(TaskError, 'readback failed'):
-            runtime.edit_task(self.sa, 'pause', 't', 1, status='paused')
-        self.assertEqual(runtime.load_task(self.sb.snapshot(), 't')[0]['status'], 'open')
-        runtime.edit_task(self.sa, 'pause', 't', 1, status='paused')
-        self.assertEqual(execution.plan(self.sb, ['t'])['decisions'][0]['reason'], 'paused')
-
-    def test_concurrent_finisher_can_close_between_selection_and_replay(self):
-        self.setup_tasks()
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.send()
-        with patch.object(runtime, 'publish', side_effect=TaskError('finish interrupted')), self.assertRaisesRegex(TaskError, 'interrupted'):
-            self.execute('original')
-        select = execution.select
-        stopped_result = execution.stopped_result
-        selected = False
-        def follow_selection(*args, **kwargs):
-            nonlocal selected
-            choice = select(*args, **kwargs)
-            selected = args[1] == 'first' and choice.get('finish_only', False)
-            return choice
-        def finish_concurrently(*args):
-            nonlocal selected
-            path = stopped_result(*args)
-            if selected:
-                selected = False
-                self.assertFalse(self.execute('second')['needs_attention'])
-            return path
-        with patch.object(execution, 'select', side_effect=follow_selection), patch.object(
-                execution, 'stopped_result', side_effect=finish_concurrently), patch.object(
-                lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            result = self.execute('first')
-        self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
-        self.assertFalse(result['needs_attention'])
-
-    def test_concurrent_rebased_finish_is_the_same_operation(self):
-        self.setup_tasks()
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.send()
-        publish = runtime.publish
-        first = True
-        def race(store, operation_id, task_id, run_id, **kwargs):
-            nonlocal first
-            if not first:
-                return publish(store, operation_id, task_id, run_id, **kwargs)
-            first = False
-            with patch.object(store, 'push', return_value=None):
-                saved = publish(store, operation_id, task_id, run_id, **kwargs)
-            self.assertFalse(self.execute('second')['needs_attention'])
-            self.assertFalse(store.contains(store.snapshot().commit, saved['authority_commit']))
-            return saved
-        with patch.object(runtime, 'publish', side_effect=race):
-            result = self.execute('first')
-        self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
-        self.assertFalse(result['needs_attention'])
-
-    def test_recovery_superseding_an_unaccepted_finish_reports_the_actual_outcome(self):
-        self.setup_tasks()
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.send()
-        publish = runtime.publish
-        def lose_finish(store, operation_id, task_id, run_id, **kwargs):
-            with patch.object(store, 'push', return_value=None):
-                saved = publish(store, operation_id, task_id, run_id, **kwargs)
-            runtime.recover(self.sb, 'stop', task_id, run_id, stopped=True, settled=True,
-                            evidence='fixture:process exited and finish not accepted')
-            sync.side_effect = TaskError('next notification unavailable')
-            return saved
-        with patch.object(signals, 'sync', wraps=signals.sync) as sync, patch.object(
-                runtime, 'publish', side_effect=lose_finish):
-            result = self.execute()
-        self.assertEqual(result['reason'], 'finish_superseded')
-        self.assertTrue(result['next']['pending'])
-        self.assertEqual(result['steps'][0]['outcome'], 'lost')
-        self.assertTrue(result['needs_attention'])
-        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            replay = self.execute()
-        self.assertEqual(replay['steps'][0]['outcome'], 'lost')
-        self.assertTrue(replay['needs_attention'])
-
-    def test_next_notification_commit_includes_a_concurrent_terminal_outcome(self):
-        from task_main_inbox_test import interface, signal
-
-        self.setup_tasks()
-        self.add('source', interface=interface())
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.start('prior', task='source')
-        self.prepare('prior', task='source')
-        signals.put(self.sa, 'source', 'prior', signal())
-        runtime.publish(self.sa, 'publish-prior', 'source', 'prior', outcome='succeeded')
-        self.send()
-        publish, sync = runtime.publish, signals.sync
-
-        def lose_finish(store, operation_id, task_id, run_id, **kwargs):
-            with patch.object(store, 'push', return_value=None):
-                saved = publish(store, operation_id, task_id, run_id, **kwargs)
-            signals.subscribe(self.sb, 'late', 'source', 't', signal_id='data-a', initial='current')
-
-            def recover_before_delivery(store, **options):
-                runtime.recover(self.sb, 'stop', task_id, run_id, stopped=True, settled=True, evidence='fixture')
-                return sync(store, **options)
-            notify.side_effect = recover_before_delivery
-            return saved
-
-        with patch.object(signals, 'sync', wraps=sync) as notify, patch.object(runtime, 'publish', side_effect=lose_finish):
-            result = self.execute()
-        self.assertEqual(result['next']['commit'], result['notifications']['authority_commit'])
-        self.assertEqual(result['notifications']['delivered'], 1)
-        self.assertEqual(result['steps'][0]['outcome'], 'lost')
-        self.assertEqual(result['reason'], 'finish_superseded')
-        self.assertTrue(result['needs_attention'])
 
     def test_saved_selection_bounds_start_for_a_stable_caller_id_from_another_clone(self):
         self.setup_tasks(); self.send()
@@ -366,63 +165,6 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(current['generation'], foreign['generation'])
         self.assertEqual(current['runner_id'], 'another-runner')
         self.assertNotIn('execution_claim', current)
-
-    def test_conflicting_late_notice_does_not_block_an_original_finish(self):
-        from task_main_inbox_test import interface, signal
-
-        self.setup_tasks('t', 'other')
-        self.add('source', interface=interface())
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.send()
-        with patch.object(runtime, 'publish', side_effect=TaskError('finish interrupted')), self.assertRaises(TaskError):
-            self.execute('original')
-        original = execution.plan(self.sa, ['t'])['decisions'][0]['finish_run_id']
-        self.start('prior', task='source')
-        self.prepare('prior', task='source')
-        signals.put(self.sa, 'source', 'prior', signal())
-        runtime.publish(self.sa, 'publish-prior', 'source', 'prior', outcome='succeeded')
-        for consumer in ('other', 't'):
-            signals.subscribe(self.sb, 'late-' + consumer, 'source', consumer, signal_id='data-a', initial='current')
-            changes, _ = signals.delivery_changes(self.sb.snapshot(), participant=consumer)
-            notice = json.loads(next(iter(changes.values())))
-            task_io.send(self.sb, 'conflict-' + consumer, consumer, notice['id'], 'conflict', {})
-        with self.assertRaises(task_io.MessageConflict):
-            signals.sync(self.sb)
-        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            with patch.object(runtime, 'publish', side_effect=TaskError('reached original finish')):
-                with self.assertRaisesRegex(TaskError, 'reached original finish'):
-                    self.execute('original')
-            result = self.execute('resume')
-            self.assertEqual(self.execute('original')['steps'], result['steps'])
-        self.assertEqual(result['steps'], [dict(task_id='t', run_id=original, outcome='succeeded')])
-        self.assertTrue(result['next']['pending'])
-        for consumer in ('other', 't'):
-            self.assertEqual([m['kind'] for m in task_io.pending(self.sb, consumer)['messages']], ['conflict'])
-
-    def test_next_plan_uses_the_commit_that_delivered_a_late_subscription(self):
-        from task_main_inbox_test import interface, signal
-
-        self.setup_tasks('t')
-        self.add('source', interface=interface())
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.start('prior', task='source')
-        self.prepare('prior', task='source')
-        signals.put(self.sa, 'source', 'prior', signal())
-        runtime.publish(self.sa, 'publish-prior', 'source', 'prior', outcome='succeeded')
-        self.send()
-        publish = runtime.publish
-
-        def subscribe_after_finish(*args, **kwargs):
-            saved = publish(*args, **kwargs)
-            signals.subscribe(self.sb, 'subscribe-existing', 'source', 't', signal_id='data-a', initial='current')
-            return saved
-
-        with patch.object(runtime, 'publish', side_effect=subscribe_after_finish):
-            result = self.execute()
-        self.assertEqual(result['notifications']['delivered'], 1)
-        self.assertEqual(result['pending_tasks'], ['t'])
-        self.assertEqual(result['next']['commit'], result['notifications']['authority_commit'])
-        self.assertEqual(result['next']['decisions'], execution.plan(self.sb, ['t'])['decisions'])
 
     def test_signal_delivery_never_launches_consumers(self):
         self.setup_tasks('a', 'b', 'excluded')
@@ -487,187 +229,11 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(runtime.list_runs(self.sa.snapshot(), 'b'), [])
         self.assertEqual(len(task_io.pending(self.sa, 'a')['messages']), 1)
         self.assertEqual(self.execute(tasks=['a'])['reason'], result['reason'])
-        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            fresh = self.execute('fresh', tasks=['a'])
-        self.assertTrue(fresh['needs_attention'])
-        self.assertEqual(fresh['reason'], result['reason'])
-        decision = fresh['next']['decisions'][0]
-        self.assertFalse(decision['ready'])
-        self.assertEqual(decision['reason'], result['reason'])
-        self.assertEqual(execution.plan(self.sb, ['a'])['decisions'][0]['reason'], 'busy')
-
-    def test_original_and_new_execution_ids_report_the_same_bound_interruption(self):
-        self.setup_tasks()
-        self.send()
-        self.worker.write_text('invalid executable format')
-        with self.assertRaises(OSError):
-            self.execute('original')
-        run, = runtime.list_runs(self.sa.snapshot(), 't')
-        marker = runtime.local_state(self.sa, 't', run['run_id']).with_suffix('.execution.json')
-        stopped = json.loads(marker.read_text())
-        self.assertEqual(stopped['phase'], 'interrupted')
-        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            for caller in ('original', 'new'):
-                result = self.execute(caller)
-                self.assertEqual(result['reason'], 'executor_failed_or_interrupted')
-                self.assertTrue(result['needs_attention'])
-            atomic_json(marker, dict(stopped, launch_id='another-launch'))
-            self.assertEqual(self.execute('original')['reason'], 'execution_outcome_unknown')
-
-    def test_stopped_executor_does_not_block_another_runner_using_a_free_slot(self):
-        self.add(max_runners=2, interface=declaration('manual'))
-        signals.enable(self.sa, 'signals')
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        working_program = self.worker.read_bytes()
-        self.script('import sys\nsys.exit(7)\n')
-        first = self.execute('original', force=True)
-        self.assertEqual(first['reason'], 'executor_failed_or_interrupted')
-        original = first['steps'][0]['run_id']
-        self.worker.write_bytes(working_program)
-        second = execution.execute(self.sa, 'another-invocation', ['t'], 'second-runner', str(self.worker), force=True)
-        self.assertEqual(second['steps'][0]['outcome'], 'succeeded')
-        self.assertNotEqual(second['steps'][0]['run_id'], original)
-        self.assertEqual(runtime.load_run(self.sb.snapshot(), 't', original)[2]['status'], 'running')
-
-    def test_conflicting_original_finish_leaves_the_free_slot_for_another_runner(self):
-        self.add(max_runners=2, interface=declaration('manual'))
-        signals.enable(self.sa, 'signals')
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.script("""import json, sys
-from pathlib import Path
-context = json.loads(Path(sys.argv[1]).read_text())
-run = context['run']
-if run['runner_id'] == 'worker':
-    data = Path(context['workspace']) / run['data_path']
-    data.mkdir(parents=True, exist_ok=True)
-    (data / 'shared.txt').write_text('original')
-result = {key: run[key] for key in ('task_id', 'run_id', 'generation')}
-result.update(protocol=context['protocol'], outcome='succeeded', summary='done')
-Path(context['result_path']).write_text(json.dumps(result))
-""")
-        with patch.object(runtime, 'publish', side_effect=TaskError('stopped before finish')), self.assertRaises(TaskError):
-            self.execute('original', force=True)
-        original, = runtime.list_runs(self.sb.snapshot(), 't')
-        self.start('competing', store=self.sb)
-        work = self.prepare('competing', store=self.sb)
-        path = original['data_path'] + '/shared.txt'
-        (work / path).parent.mkdir(parents=True, exist_ok=True)
-        (work / path).write_text('competing')
-        runtime.publish(self.sb, 'finish-competing', 't', 'competing', outcome='succeeded')
-        with self.assertRaisesRegex(TaskError, 'Concurrent output'):
-            self.execute('retry-original', force=True)
-        plan = execution.plan(self.sa, ['t'], force=True, runner='fresh-runner')
-        self.assertEqual(plan['decisions'][0]['reason'], 'explicit_request')
-        result = execution.execute(self.sa, 'independent', ['t'], 'fresh-runner', str(self.worker), force=True)
-        self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
-        snapshot = self.sb.snapshot()
-        self.assertEqual(snapshot.read(path), b'competing')
-        self.assertEqual(runtime.load_run(snapshot, 't', original['run_id'])[2]['status'], 'running')
-
-    def test_unrecognized_input_can_be_corrected_before_the_original_finish_is_sent(self):
-        self.setup_tasks()
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.send()
-        self.script('import json, sys\nfrom pathlib import Path\n'
-                    'c = json.loads(Path(sys.argv[1]).read_text())\n'
-                    'r = {k: c["run"][k] for k in ("task_id","run_id","generation")}\n'
-                    'r.update(protocol=c["protocol"], outcome="succeeded", summary="done", '
-                    'input_results={"missing": {"status": "succeeded"}})\n'
-                    'Path(c["result_path"]).write_text(json.dumps(r))\n')
-        with self.assertRaisesRegex(TaskError, 'not present'):
-            self.execute('original')
-        run, = runtime.list_runs(self.sa.snapshot(), 't')
-        self.assertEqual(run['status'], 'running')
-        self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'invalid_executor_result')
-        original = self.sa.local / 'publications' / ('finish-' + run['run_id'] + '.json')
-        self.assertFalse(original.exists())
-        path = self.sa.local / 'executions' / digest('original') / '0/result.json'
-        result = json.loads(path.read_text())
-        result['input_results'] = {'one': {'status': 'succeeded'}}
-        atomic_json(path, result)
-        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            done = self.execute('corrected')
-        self.assertEqual(done['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
-        self.assertEqual(task_io.pending(self.sb, 't')['messages'], [])
-
-    def test_missing_required_output_can_be_repaired_before_finishing_the_original_run(self):
-        from task_main_inbox_test import interface, signal
-
-        self.add('t', interface=interface(required=True))
-        signals.enable(self.sa, 'signals')
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.send()
-        self.script('import json, sys\nfrom pathlib import Path\n'
-                    'c = json.loads(Path(sys.argv[1]).read_text())\n'
-                    'r = {k: c["run"][k] for k in ("task_id","run_id","generation")}\n'
-                    'r.update(protocol=c["protocol"], outcome="succeeded", summary="done")\n'
-                    'Path(c["result_path"]).write_text(json.dumps(r))\n')
-        with self.assertRaisesRegex(TaskError, 'Required output signal'):
-            self.execute()
-        row = execution.plan(self.sa, ['t'])['decisions'][0]
-        self.assertEqual((row['ready'], row['reason']), (False, 'invalid_executor_result'))
-        run, = runtime.list_runs(self.sa.snapshot(), 't')
-        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            with self.assertRaises(execution.InvalidExecutorResult):
-                self.execute('fresh')
-            signals.put(self.sa, 't', run['run_id'], dict(signal(), task_id='t'))
-            done = self.execute('fresh')
-        self.assertEqual(done['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
-
-    def test_corrected_signal_reopens_a_finish_that_was_never_sent(self):
-        from task_main_inbox_test import interface, signal
-
-        self.add('t', interface=interface(required=True))
-        signals.enable(self.sa, 'signals')
-        main_io.migrate(self.sa, 'main-inbox', drained=True)
-        self.send()
-        self.script("""import json, sys
-from pathlib import Path
-context = json.loads(Path(sys.argv[1]).read_text())
-result = {key: context['run'][key] for key in ('task_id', 'run_id', 'generation')}
-result.update(protocol=context['protocol'], outcome='succeeded', summary='done',
-              input_results={'one': {'status': 'succeeded'}})
-Path(context['result_path']).write_text(json.dumps(result))
-""")
-        with patch.object(runtime, 'publish', side_effect=TaskError('stopped before finish')), self.assertRaises(TaskError):
-            self.execute('original')
-        run, = runtime.list_runs(self.sa.snapshot(), 't')
-        rid = run['run_id']
-        op = 'finish-' + rid
-        state = json.loads(runtime.local_state(self.sa, 't', rid).read_text())
-        work = Path(state['path'])
-        args = execution.finish_arguments(execution.worker_result(work.parent / 'result.json', run))
-        output = dict(signal(), task_id='t')
-        target = work / signals.put(self.sa, 't', rid, output)['path']
-        target.write_text(json.dumps(dict(signal(value=2), task_id='t')))
-        saved = self.sa.local / 'publications' / (op + '.json')
-        journal = self.sa.local / 'operations' / (op + '.json')
-
-        self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'invalid_executor_result')
-        with self.assertRaisesRegex(TaskError, 'Confirmed signal changed'):
-            runtime.publish(self.sa, op, 't', rid, **args)
-        self.assertFalse(saved.exists())
-        self.assertFalse(journal.exists())
-        # Old versions could save this invalid preparation before a push candidate existed.
-        with patch.object(signals, 'check_output_evidence'), patch.object(self.sa, 'transact', side_effect=OSError), self.assertRaises(OSError):
-            runtime.publish(self.sa, op, 't', rid, **args)
-        self.assertTrue(saved.exists())
-        self.assertFalse(journal.exists())
-        target.unlink()
-        signals.put(self.sa, 't', rid, output)
-        self.assertEqual(execution.plan(self.sa, ['t'])['decisions'][0]['reason'], 'finish_pending')
-        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
-            done = self.execute('fresh')
-        self.assertEqual(done['steps'], [dict(task_id='t', run_id=rid, outcome='succeeded')])
-        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
 
     def test_successful_process_without_bound_result_cannot_finish(self):
         self.setup_tasks(); self.send(); self.script('pass\n')
         with self.assertRaisesRegex(TaskError, 'result file'):
             self.execute()
-        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')), self.assertRaisesRegex(
-                execution.InvalidExecutorResult, 'missing or invalid'):
-            self.execute('new-trigger')
         run = runtime.list_runs(self.sa.snapshot(), 't')[0]
         self.assertEqual(run['status'], 'running')
         self.assertEqual(len(task_io.pending(self.sa, 't')['messages']), 1)
@@ -827,27 +393,6 @@ Path(context['result_path']).write_text(json.dumps(result))
             result = self.execute(store=self.sb)
         self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
         self.assertEqual(task_io.pending(self.sb, 't')['messages'], [])
-
-    def test_admission_reports_an_invalid_concurrent_result_as_an_error(self):
-        self.setup_tasks()
-        self.send()
-        broken = self.base / 'missing-result-worker'
-        broken.write_text('#!' + sys.executable + '\npass\n')
-        broken.chmod(0o700)
-        start = runtime.start
-
-        def race(store, operation, task, runner, **kwargs):
-            if runner == 'worker':
-                with self.assertRaises(execution.InvalidExecutorResult):
-                    execution.execute(store, 'competing', [task], 'other-runner', str(broken))
-            return start(store, operation, task, runner, **kwargs)
-
-        with patch.object(runtime, 'start', side_effect=race):
-            with self.assertRaisesRegex(execution.InvalidExecutorResult, 'missing or invalid'):
-                self.execute('selected')
-        run, = runtime.list_runs(self.sb.snapshot(), 't')
-        self.assertEqual((run['status'], run['runner_id']), ('running', 'other-runner'))
-        self.assertEqual(len(task_io.pending(self.sb, 't')['messages']), 1)
 
     def test_admission_rechecks_inbox_after_another_worker_consumed_selected_inputs(self):
         self.setup_tasks(); self.send()
