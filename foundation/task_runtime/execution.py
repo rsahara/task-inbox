@@ -149,6 +149,25 @@ def stopped_result(store, snapshot, task_id, run_id):
     return None
 
 
+def stopped_decision(store, snapshot, task_id, active):
+    stopped = None
+    for slot in active['slots'].values():
+        if not slot.get('run_id'):
+            continue
+        try:
+            result = stopped_result(store, snapshot, task_id, slot['run_id'])
+        except StoppedExecutor:
+            stopped = dict(ready=False, reason='executor_failed_or_interrupted', needs_attention=True)
+            continue
+        except InvalidExecutorResult:
+            stopped = dict(ready=False, reason='invalid_executor_result', needs_attention=True)
+            continue
+        if result:
+            stopped = dict(ready=True, reason='finish_pending', finish_run_id=slot['run_id'])
+            break
+    return stopped
+
+
 def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None, used=()):
     task_ids = selected_tasks(task_ids)
     program = installed(store, condition_adapter, 'Condition adapter') if condition_adapter else None
@@ -157,21 +176,7 @@ def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None,
     for task_id in task_ids:
         task, active = runtime.load_task(snapshot, task_id)
         interface = interfaces.declaration(task)
-        stopped = None
-        for slot in active['slots'].values():
-            if not slot.get('run_id'):
-                continue
-            try:
-                result = stopped_result(store, snapshot, task_id, slot['run_id'])
-            except StoppedExecutor:
-                stopped = dict(ready=False, reason='executor_failed_or_interrupted', needs_attention=True)
-                continue
-            except InvalidExecutorResult:
-                stopped = dict(ready=False, reason='invalid_executor_result', needs_attention=True)
-                continue
-            if result:
-                stopped = dict(ready=True, reason='finish_pending', finish_run_id=slot['run_id'])
-                break
+        stopped = stopped_decision(store, snapshot, task_id, active)
         if stopped:
             # Recovery belongs to the original inputs. Other tasks can still
             # be planned when a stopped executor left unusable evidence.
@@ -293,7 +298,14 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
     reason, attention = 'limit_reached', False
     with store.lock(store.local / ('execute-' + digest(execution_id) + '.lock')), ExitStack() as lifetime:
         for index in range(limit):
-            delivery = signals.sync(store)
+            participant = task_ids[0]
+            snapshot = store.snapshot()
+            active = runtime.load_task(snapshot, participant)[1]
+            if stopped_decision(store, snapshot, participant, active):
+                # Complete the original inputs before admitting newly arrived notices.
+                delivery = dict(delivered=0, blocked=[], needs_attention=False)
+            else:
+                delivery = signals.sync(store, participant=participant, snapshot=snapshot)
             try:
                 choice = select(store, execution_id, index, task_ids, condition_adapter=checker,
                                 force=force and index == 0, used=used)
@@ -389,7 +401,7 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
         # This scan schedules later work. The next invocation owns any retry.
         try:
             snapshot = store.snapshot()
-            delivery = signals.sync(store, snapshot=snapshot)
+            delivery = signals.sync(store, participant=participant, snapshot=snapshot)
             if delivery.get('authority_commit'):
                 snapshot = Snapshot(store, delivery['authority_commit'])
             remaining = plan(store, task_ids, condition_adapter=checker, used=used, snapshot=snapshot)

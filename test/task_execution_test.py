@@ -331,6 +331,34 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(current['runner_id'], 'another-runner')
         self.assertNotIn('execution_claim', current)
 
+    def test_conflicting_late_notice_does_not_block_an_original_finish(self):
+        from task_main_inbox_test import interface, signal
+
+        self.setup_tasks('t', 'other')
+        self.add('source', interface=interface())
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        with patch.object(runtime, 'publish', side_effect=TaskError('finish interrupted')), self.assertRaises(TaskError):
+            self.execute('original')
+        original = execution.plan(self.sa, ['t'])['decisions'][0]['finish_run_id']
+        self.start('prior', task='source')
+        self.prepare('prior', task='source')
+        signals.put(self.sa, 'source', 'prior', signal())
+        runtime.publish(self.sa, 'publish-prior', 'source', 'prior', outcome='succeeded')
+        for consumer in ('other', 't'):
+            signals.subscribe(self.sb, 'late-' + consumer, 'source', consumer, signal_id='data-a', initial='current')
+            changes, _ = signals.delivery_changes(self.sb.snapshot(), participant=consumer)
+            notice = json.loads(next(iter(changes.values())))
+            task_io.send(self.sb, 'conflict-' + consumer, consumer, notice['id'], 'conflict', {})
+        with self.assertRaises(task_io.MessageConflict):
+            signals.sync(self.sb)
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            result = self.execute('resume')
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=original, outcome='succeeded')])
+        self.assertTrue(result['next']['pending'])
+        for consumer in ('other', 't'):
+            self.assertEqual([m['kind'] for m in task_io.pending(self.sb, consumer)['messages']], ['conflict'])
+
     def test_next_plan_uses_the_commit_that_delivered_a_late_subscription(self):
         from task_main_inbox_test import interface, signal
 
