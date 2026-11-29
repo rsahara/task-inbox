@@ -337,7 +337,7 @@ push can no longer succeed: the same request is revalidated against current main
 Prepared publication output remains fixed. A successful conditional push
 completes output and inbox publication immediately. Publish and finish return
 `authority_commit`, the original commit containing the accepted receipt.
-Task definition changes, execution grants, separate input acknowledgements, and deletion of recovery
+Task registration, changes to admission policy, execution grants, separate input acknowledgements, and deletion of recovery
 evidence require an authoritative record before a caller can act on them.
 The executor's normal pending-work check can retry its original finish if the
 same run still holds its slot. A new execution on the owning checkout can finish

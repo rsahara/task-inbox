@@ -106,8 +106,8 @@ def stopped_result(store, snapshot, task_id, run_id):
     result = workspace.parent / 'result.json'
     if (run['status'] == 'running' and record.get('run_id') == run_id
             and record.get('generation') == local.get('generation') == run['generation']
-            and claim.get('launch_id') and claim['launch_id'] == record.get('launch_id')
-            and result.is_file()):
+            and claim.get('launch_id') and claim['launch_id'] == record.get('launch_id')):
+        worker_result(result, run)
         return result
     return None
 
@@ -120,15 +120,19 @@ def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None,
     for task_id in task_ids:
         task, active = runtime.load_task(snapshot, task_id)
         interface = interfaces.declaration(task)
+        finish_run = next((slot['run_id'] for slot in active['slots'].values() if slot.get('run_id')
+                           and stopped_result(store, snapshot, task_id, slot['run_id'])), None)
+        if finish_run:
+            # A saved result belongs to the original input plan. New input is
+            # evaluated after the original run has closed.
+            decisions.append(dict(task_id=task_id, ready=True, reason='finish_pending', finish_run_id=finish_run,
+                                  message_ids=[], ignored_message_ids=[], signals=[], interface=interface))
+            continue
         if interface['readiness'] == 'inbox' and task['execution']['max_runners'] != 1:
             raise TaskError('Inbox execution requires max_runners=1')
         values = inputs(store, snapshot, task_id, interface)
         ready, reason = False, 'manual_only'
-        finish_run = next((slot['run_id'] for slot in active['slots'].values() if slot.get('run_id')
-                           and stopped_result(store, snapshot, task_id, slot['run_id'])), None)
-        if finish_run:
-            ready, reason = True, 'finish_pending'
-        elif task['status'] != 'open' or task.get('archived_at'):
+        if task['status'] != 'open' or task.get('archived_at'):
             reason = 'paused'
         elif sum(bool(s.get('run_id')) for s in active['slots'].values()) >= task['execution']['max_runners']:
             reason = 'busy'
@@ -153,8 +157,6 @@ def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None,
         decisions.append(dict(task_id=task_id, ready=ready, reason=reason,
                               message_ids=values['message_ids'], ignored_message_ids=values['ignored_message_ids'],
                               signals=refs, interface=interface))
-        if finish_run:
-            decisions[-1]['finish_run_id'] = finish_run
     return dict(protocol=PROTOCOL, commit=snapshot.commit, decisions=decisions)
 
 
@@ -189,7 +191,10 @@ def select(store, execution_id, index, task_ids, *, condition_adapter, force, us
 def worker_result(path, run):
     if not path.is_file() or path.is_symlink() or path.stat().st_size > 262144:
         raise TaskError('Executor must write a bounded result file before returning success')
-    value = json.loads(path.read_text())
+    try:
+        value = json.loads(path.read_text())
+    except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
+        raise TaskError('Executor must supply a readable JSON result for the original run') from None
     if (not isinstance(value, dict) or value.get('protocol') != PROTOCOL
             or type(value.get('generation')) is not int
             or any(value.get(k) != run[k] for k in ('task_id', 'run_id', 'generation'))

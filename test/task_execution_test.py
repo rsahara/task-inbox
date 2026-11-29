@@ -121,6 +121,30 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(result['steps'], [dict(task_id='t', run_id=choice['finish_run_id'], outcome='succeeded')])
         self.assertEqual(result['next']['decisions'][0]['reason'], 'inbox_empty')
 
+    def test_pending_finish_uses_its_original_result_before_inspecting_new_input(self):
+        self.setup_tasks()
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        with patch.object(runtime, 'publish', side_effect=TaskError('finish interrupted')), self.assertRaisesRegex(TaskError, 'interrupted'):
+            self.execute('original')
+        choice = execution.plan(self.sa, ['t'])['decisions'][0]
+        run_id = choice['finish_run_id']
+        path = execution.stopped_result(self.sa, self.sa.snapshot(), 't', run_id)
+        valid = path.read_bytes()
+        wrong = json.loads(valid)
+        wrong['task_id'] = 'another-task'
+        path.write_text(json.dumps(wrong))
+        with self.assertRaisesRegex(TaskError, 'bind a terminal outcome'):
+            execution.plan(self.sa, ['t'])
+        path.write_bytes(valid)
+        read_inputs = execution.inputs
+        def break_later_inputs(store, snapshot, task_id, interface):
+            if runtime.load_run(snapshot, task_id, run_id)[2]['status'] == 'running':
+                raise TaskError('invalid later input')
+            return read_inputs(store, snapshot, task_id, interface)
+        with patch.object(execution, 'inputs', side_effect=break_later_inputs), patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            self.assertEqual(self.execute('next-trigger')['steps'][0]['outcome'], 'succeeded')
+
     def test_pause_requires_durable_admission_control(self):
         self.setup_tasks()
         self.send()

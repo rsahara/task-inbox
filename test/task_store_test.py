@@ -162,6 +162,10 @@ class StoreTest(RuntimeCase):
         self.assertEqual(self.git(self.a, 'for-each-ref', '--format=%(refname)', 'refs/task-runtime-pending/'), '')
         self.assertEqual(self.add()['id'], 't')
 
+    def send_output(self):
+        return self.sa.transact('send-output', {'kind': 'save-report'},
+            lambda snapshot: ({'reports/daily.txt': b'saved report'}, {'id': 'daily'}), accept_push=True)
+
     def test_later_invocation_retries_the_same_candidate_when_successful_push_is_missing(self):
         push = self.sa.push
         attempts = []
@@ -173,10 +177,10 @@ class StoreTest(RuntimeCase):
             return push(ref, candidate, expected)
 
         with patch.object(self.sa, 'push', side_effect=acknowledge_without_pushing_once):
-            self.assertEqual(self.add()['id'], 't')
+            self.assertEqual(self.send_output()['id'], 'daily')
             self.assertEqual(len(attempts), 1)
             self.assertEqual(self.sb.fetch(), attempts[0][2])
-            self.assertEqual(self.add()['id'], 't')
+            self.assertEqual(self.send_output()['id'], 'daily')
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[0], attempts[1])
         self.assertEqual(self.sb.fetch(), attempts[0][1])
@@ -231,22 +235,22 @@ class StoreTest(RuntimeCase):
 
         with patch.object(self.sa, 'push', side_effect=track_push) as pushed, \
                 patch.object(self.sa, 'fetch', side_effect=fetch_before_push):
-            self.assertEqual(self.add()['id'], 't')
+            self.assertEqual(self.send_output()['id'], 'daily')
         self.assertEqual(pushed.call_count, 1)
         self.assertEqual(self.sb.fetch(), pushed.call_args.args[1])
 
     def test_later_invocation_can_rebuild_a_missing_candidate_after_git_gc(self):
         before = self.sa.fetch()
         with patch.object(self.sa, 'push', return_value='') as sent:
-            self.assertEqual(self.add()['id'], 't')
+            self.assertEqual(self.send_output()['id'], 'daily')
         self.assertEqual(self.sb.fetch(), before)
-        journal = json.loads((self.sa.local / 'operations/add-t.json').read_text())
+        journal = json.loads((self.sa.local / 'operations/send-output.json').read_text())
         candidate = journal['pending']['candidate']
         self.assertEqual(sent.call_count, 1)
         self.git(self.a, 'prune', '--expire=now')
         self.assertEqual(git(self.a, 'cat-file', '--batch-check', input=candidate + '\n'), candidate + ' missing')
-        self.assertEqual(self.add()['id'], 't')
-        self.assertEqual(self.sb.snapshot().metadata(CONTROL + '/operations/add-t.json')['result']['id'], 't')
+        self.assertEqual(self.send_output()['id'], 'daily')
+        self.assertEqual(self.sb.snapshot().metadata(CONTROL + '/operations/send-output.json')['result']['id'], 'daily')
 
 
 class IndexedSnapshotTest(RuntimeCase):
