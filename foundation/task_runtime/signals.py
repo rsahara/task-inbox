@@ -57,13 +57,9 @@ def path(snapshot, task_id):
 
 def catalog(snapshot, task_id, *, include_ended=True):
     prefix = path(snapshot, task_id)
-    names = sorted(p for p in snapshot.entries if p.startswith(prefix) and p.endswith('.json'))
-    return _catalog(task_id, ((name, snapshot.read(name)) for name in names), include_ended)
-
-
-def _catalog(task_id, files, include_ended=True):
     result = {}
-    for name, data in files:
+    for name in sorted(p for p in snapshot.entries if p.startswith(prefix) and p.endswith('.json')):
+        data = snapshot.read(name)
         value = validate(json.loads(data), task_id)
         if value['id'] in result:
             raise TaskError('Duplicate signal ID')
@@ -476,7 +472,7 @@ def delivery_changes(snapshot, *, task_id=None, participant=None, run=None, conf
     return changes, count
 
 
-def check_output_evidence(store, run, local, *, source=None, authority=None, touched=()):
+def check_output_evidence(store, run, local, *, source, touched):
     """Check the confirmed bytes before a finish can bind its source."""
     from . import interfaces
     from .store import Snapshot
@@ -486,21 +482,7 @@ def check_output_evidence(store, run, local, *, source=None, authority=None, tou
     interfaces.require_outputs(task, local)
     confirmed = local.get('confirmed_signals', {})
     prefix = runtime.data_prefix(run, task_id) + 'signals/'
-    if source is not None:
-        values = catalog(source, task_id)
-    elif confirmed:
-        from . import main_io
-        baseline = main_io.published_source(store, run, snapshot=authority)
-        files = {p: baseline.read(p) for p in baseline.entries if p.startswith(prefix) and p.endswith('.json')}
-        for name, target in main_io.workspace_files(task_id, run['run_id'], local, run, prefix=prefix):
-            if name.endswith('.json'):
-                if target:
-                    files[name] = target.read_bytes()
-                else:
-                    files.pop(name, None)
-        values = _catalog(task_id, files.items())
-    else:
-        return
+    values = catalog(source, task_id)
     for sid, fingerprint in confirmed.items():
         value = values.get(sid, {}).get('value')
         if value is None or digest(value) != fingerprint:
@@ -517,7 +499,7 @@ def check_output_evidence(store, run, local, *, source=None, authority=None, tou
 
 def finish_changes(store, snapshot, run, outcome, changes, local):
     """Atomically deliver the confirmed signals of a successful finish."""
-    from .store import Snapshot
+    from . import main_io
     if outcome != 'succeeded':
         prefix = path(snapshot, run['task_id'])
         for name in list(changes):
@@ -525,11 +507,5 @@ def finish_changes(store, snapshot, run, outcome, changes, local):
                 del changes[name]
         return {}, 0
     confirmed = local.get('confirmed_signals', {})
-    projected = Snapshot(store, snapshot.commit)
-    projected.entries = dict(snapshot.entries)
-    for name, entry in changes.items():
-        if entry is None:
-            projected.entries.pop(name, None)
-        else:
-            projected.entries[name] = entry if isinstance(entry, tuple) else store.blob(entry)
+    projected = main_io.project_changes(store, snapshot, changes)
     return delivery_changes(projected, task_id=run['task_id'], run=run, confirmed=confirmed)

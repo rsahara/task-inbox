@@ -140,8 +140,9 @@ def migrate(store, operation_id, *, drained=False, subscriptions=None):
     return store.transact(operation_id, request, apply)
 
 
-def workspace_files(task_id, run_id, state, run, *, prefix='', include_signals=True):
-    """Select the working files eligible for the next publication."""
+def workspace_changes(store, state, run, baseline, *, prefix='', include_signals=True):
+    """Capture eligible workspace changes without saving a publication snapshot."""
+    task_id, run_id = run['task_id'], run['run_id']
     work = Path(state['path'])
     if (not state.get('prepared') or state['generation'] != run['generation'] or
             work.is_symlink() or not work.is_dir() or
@@ -166,27 +167,39 @@ def workspace_files(task_id, run_id, state, run, *, prefix='', include_signals=T
         paths.discard(path)
     if any(not runtime.allowed(task_id, run_id, p, run) for p in paths):
         raise TaskError("Work history or pending files cross the run's data/artifact boundary")
+    changes = {}
     for path in paths:
         if not path.startswith(prefix) or (not include_signals and path.startswith(runtime.data_prefix(run, task_id) + 'signals/')):
             continue
         target = work / path
         if target.is_symlink() or any(p.is_symlink() for p in target.parents if work in p.parents):
             raise TaskError('Run outputs cannot contain symlinks')
-        if target.exists() and not target.is_file():
+        is_file = target.is_file()
+        if target.exists() and not is_file:
             raise TaskError('Run outputs must be regular files')
-        yield path, target if target.is_file() else None
+        entry = store.blob(target.read_bytes()) if is_file else None
+        if entry and target.stat().st_mode & 0o111:
+            entry = ('100755', *entry[1:])
+        if baseline.entries.get(path) != entry:
+            changes[path] = entry
+    return changes
+
+
+def project_changes(store, snapshot, changes):
+    projected = Snapshot(store, snapshot.commit)
+    projected.entries = dict(snapshot.entries)
+    for name, entry in changes.items():
+        if entry is None:
+            projected.entries.pop(name, None)
+        else:
+            projected.entries[name] = entry if isinstance(entry, tuple) else store.blob(entry)
+    return projected
 
 
 def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=True):
     """Capture explicitly published files without touching worker HEAD or index."""
     baseline = published_source(store, run)
-    changes = {}
-    for path, target in workspace_files(task_id, run_id, state, run, include_signals=include_signals):
-        entry = store.blob(target.read_bytes()) if target else None
-        if entry and target.stat().st_mode & 0o111:
-            entry = ('100755', *entry[1:])
-        if baseline.entries.get(path) != entry:
-            changes[path] = entry
+    changes = workspace_changes(store, state, run, baseline, include_signals=include_signals)
     ref = 'refs/task-runtime-snapshots/' + store.local.name + '/' + identity(task_id) + '/' + identity(run_id)
     # The tree is relative to the accepted baseline. Keep earlier attempts
     # reachable too, so an unaccepted push can still replay after local GC.

@@ -93,14 +93,17 @@ requires a retry. `--check` does not run signal
 sync, write shared refs, admit a run or start a worker. A condition adapter is trusted
 to be read-only. If all slots are occupied, a stopped executor with missing
 or invalid terminal evidence makes the task ineligible with reason
-`invalid_executor_result`. On a task configured for several runners, another
-runner can use a free slot while the stopped run retains its own slot and any
-conflicting output. Use `--check --runner <id>` to see readiness for that runner.
+`invalid_executor_result`. On a task configured for several runners, a new
+runner on the owning checkout can finish a valid stopped run even if a slot is
+free. If the stopped run lacks valid evidence or its output conflicts with
+published data, the new runner can use the free slot. Use `--check --runner <id>`
+to see readiness for that runner.
 Other selected tasks are still evaluated. Executing that task reports a command error (exit
 status 1) and keeps its inputs and slot. Once the original evidence is restored,
 the same execution ID can retry the selection. Required output signal confirmations
 and their contents are checked against the run's pinned task definition and the
-submitted signal values before the runtime prepares a successful finish. Restoring
+submitted signal values before the runtime prepares a successful finish. Changed
+signal outputs must have been confirmed with `signal put`. Restoring
 the confirmed file lets the stopped run finish without launching a new worker. Bundled input IDs and results must also be valid before
 the runtime saves the finish preparation. The executor finishes the inputs that are still
 pending. If a concurrent worker already accepted the same message, its recorded outcome

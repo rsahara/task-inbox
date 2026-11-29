@@ -134,7 +134,30 @@ def stopped_workspace(store, run):
     return local, workspace
 
 
-def stopped_result(store, snapshot, task_id, run_id):
+def check_recovery_outputs(store, snapshot, run, local, prepared, outcome, *, require_merge):
+    if not require_merge and (prepared or outcome != 'succeeded'):
+        return
+    baseline = main_io.published_source(store, run, snapshot=snapshot)
+    if prepared:
+        if prepared['previous_source'] != run['source_head']:
+            raise TaskError('Another publication changed the stopped run')
+        source = Snapshot(store, prepared['source_head'])
+        changes = {path: source.entries.get(path) for path in prepared['touched']}
+    else:
+        prefix = '' if require_merge else runtime.data_prefix(run, run['task_id']) + 'signals/'
+        changes = main_io.workspace_changes(store, local, run, baseline, prefix=prefix,
+                                            include_signals=outcome == 'succeeded')
+        if outcome == 'succeeded':
+            source = main_io.project_changes(store, baseline, changes)
+            signals.check_output_evidence(store, run, local, source=source, touched=changes)
+    if require_merge:
+        for path, submitted in changes.items():
+            expected, current = baseline.entries.get(path), snapshot.entries.get(path)
+            if current != expected:
+                main_io.merge_entry(store, path, expected, current, submitted)
+
+
+def stopped_result(store, snapshot, task_id, run_id, *, require_merge=False):
     if not runtime.local_state(store, task_id, run_id).with_suffix('.execution.json').is_file():
         return None
     run = runtime.load_run(snapshot, task_id, run_id)[2]
@@ -148,9 +171,8 @@ def stopped_result(store, snapshot, task_id, run_id):
         request = runtime.publication_request(task_id, run_id, **finish_arguments(value))
         if prepared is None and (not workspace.is_dir() or workspace.is_symlink() or not (workspace / '.git').exists()):
             raise TaskError('Original executor workspace is missing')
-        if prepared is None and value['outcome'] == 'succeeded' and main_io.enabled(snapshot):
-            signals.check_output_evidence(store, run, local, authority=snapshot)
         if main_io.enabled(snapshot):
+            check_recovery_outputs(store, snapshot, run, local, prepared, value['outcome'], require_merge=require_merge)
             runtime.finish_inputs(snapshot, run, request, prepared['local_confirmation'] if prepared else local)
         elif value.get('input_results') is not None:
             raise TaskError('Bundled input results require main inbox storage')
@@ -162,22 +184,23 @@ def stopped_result(store, snapshot, task_id, run_id):
 def stopped_decision(store, snapshot, task_id, task, active, runner):
     occupied = [slot['run_id'] for slot in active['slots'].values() if slot.get('run_id')]
     full = len(occupied) >= task['execution']['max_runners']
+    independent = False
     if runner:
         own = [run_id for run_id in occupied if runtime.load_run(snapshot, task_id, run_id)[2]['runner_id'] == runner]
         if own:
             occupied = own
-        elif not full:
-            return None
+        else:
+            independent = not full
     stopped = None
     for run_id in occupied:
         try:
-            if stopped_result(store, snapshot, task_id, run_id):
+            if stopped_result(store, snapshot, task_id, run_id, require_merge=independent):
                 return dict(ready=True, reason='finish_pending', finish_run_id=run_id)
         except StoppedExecutor:
             stopped = dict(ready=False, reason='executor_failed_or_interrupted', needs_attention=True)
         except InvalidExecutorResult:
             stopped = dict(ready=False, reason='invalid_executor_result', needs_attention=True)
-    return stopped if full or runner else None
+    return stopped if full or (runner and not independent) else None
 
 
 def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None, used=(), runner=None):

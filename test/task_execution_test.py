@@ -697,6 +697,13 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         self.assertNotEqual(second['steps'][0]['run_id'], original)
         self.assertEqual(runtime.load_run(self.sb.snapshot(), 't', original)[2]['status'], 'running')
 
+    def test_new_runner_recovers_a_stopped_executor_even_with_a_free_slot(self):
+        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}}, multi=True)
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            result = execution.execute(self.sa, 'retry', ['t'], 'new-runner', str(self.worker), force=True)
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
+
     def test_full_slots_recover_the_stopped_run_owned_by_the_runner(self):
         first = self.stop_before_finish(multi=True)
         self.script("""import json, sys
@@ -707,9 +714,15 @@ result = {key: run[key] for key in ('task_id', 'run_id', 'generation')}
 result.update(protocol=context['protocol'], outcome='failed', summary='could not complete')
 Path(context['result_path']).write_text(json.dumps(result))
 """)
-        with patch.object(runtime, 'publish', side_effect=TaskError('before finish')), self.assertRaisesRegex(
-                TaskError, 'before finish'):
-            execution.execute(self.sa, 'second', ['t'], 'second-runner', str(self.worker), force=True)
+        marker = runtime.local_state(self.sa, 't', first['run_id']).with_suffix('.execution.json')
+        held = marker.rename(marker.with_suffix('.held'))
+        try:
+            # The second runner was admitted before the first exit was observable.
+            with patch.object(runtime, 'publish', side_effect=TaskError('before finish')), self.assertRaisesRegex(
+                    TaskError, 'before finish'):
+                execution.execute(self.sa, 'second', ['t'], 'second-runner', str(self.worker), force=True)
+        finally:
+            held.rename(marker)
         runs = runtime.list_runs(self.sb.snapshot(), 't')
         second, = [run for run in runs if run['runner_id'] == 'second-runner']
         with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
@@ -742,6 +755,8 @@ Path(context['result_path']).write_text(json.dumps(result))
         (work / path).parent.mkdir(parents=True, exist_ok=True)
         (work / path).write_text('competing')
         runtime.publish(self.sb, 'finish-competing', 't', 'competing', outcome='succeeded')
+        plan = execution.plan(self.sa, ['t'], force=True, runner='fresh-runner')
+        self.assertEqual(plan['decisions'][0]['reason'], 'explicit_request')
         with self.assertRaisesRegex(TaskError, 'Concurrent output'):
             self.execute('retry-original', force=True)
         plan = execution.plan(self.sa, ['t'], force=True, runner='fresh-runner')
@@ -845,6 +860,40 @@ Path(context['result_path']).write_text(json.dumps(result))
         with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
             done = self.execute('fresh')
         self.assertEqual(done['steps'], [dict(task_id='t', run_id=rid, outcome='succeeded')])
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
+
+    def test_unconfirmed_optional_signal_keeps_stopped_executor_ineligible(self):
+        from task_main_inbox_test import interface, signal
+
+        self.add('t', interface=interface())
+        signals.enable(self.sa, 'signals')
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.send()
+        output = dict(signal(), task_id='t')
+        self.script("""import json, sys
+from pathlib import Path
+context = json.loads(Path(sys.argv[1]).read_text())
+run = context['run']
+target = Path(context['workspace']) / run['data_path'] / 'signals/data-a.json'
+target.parent.mkdir(parents=True, exist_ok=True)
+target.write_text(json.dumps(""" + repr(output) + """))
+result = {key: run[key] for key in ('task_id', 'run_id', 'generation')}
+result.update(protocol=context['protocol'], outcome='succeeded', summary='done',
+              input_results={'one': {'status': 'succeeded'}})
+Path(context['result_path']).write_text(json.dumps(result))
+""")
+        with self.assertRaisesRegex(TaskError, 'Publish signals through signal put'):
+            self.execute('original')
+        run, = runtime.list_runs(self.sa.snapshot(), 't')
+        row = execution.plan(self.sa, ['t'])['decisions'][0]
+        self.assertEqual((row['ready'], row['reason']), (False, 'invalid_executor_result'))
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'pending')
+        target = self.result_file(run['run_id']).parent / 'work' / run['data_path'] / 'signals/data-a.json'
+        target.unlink()
+        signals.put(self.sa, 't', run['run_id'], output)
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            result = self.execute('retry')
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
         self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
 
     def test_successful_process_without_bound_result_cannot_finish(self):
