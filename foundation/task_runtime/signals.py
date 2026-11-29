@@ -252,7 +252,7 @@ def sync(store, *, task_id=None, participant=None, snapshot=None):
         # The request binds the snapshot and source filter; replay never invents a delivery.
         operation = 'signal-sync-' + digest([snapshot.commit, task_id, participant])[:48]
         return store.transact(operation, dict(kind='signal-sync', task_id=task_id, participant=participant,
-                                              observed=snapshot.commit), apply, accept_push=True)
+                                              observed=snapshot.commit), apply, accept_push=True, include_commit=True)
     if not enabled(snapshot):
         return dict(required=False, delivered=0, blocked=[], needs_attention=False)
     subscriptions = snapshot.json(SUBSCRIPTIONS, {'subscriptions': []})['subscriptions']

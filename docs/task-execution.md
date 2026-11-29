@@ -116,7 +116,8 @@ The caller can use the returned `next` plan and `pending_tasks` to choose a late
 trigger or schedule. Each task has its own run, workspace, heartbeat, execution
 claim and completion. Delivery never starts downstream work.
 
-The entrypoint scans pending work after a successful finish. It accepts the push
+The entrypoint scans pending work after a successful finish. When this scan
+delivers a notification, its next plan includes the newly saved message. It accepts the push
 response and sends a missing finish on the next invocation that finds the original
 run still occupying its slot. This scan can return `finish_pending` for that next
 invocation. If the follow-up scan cannot complete, the completed step

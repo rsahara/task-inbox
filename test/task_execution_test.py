@@ -326,6 +326,31 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(current['runner_id'], 'another-runner')
         self.assertNotIn('execution_claim', current)
 
+    def test_next_plan_uses_the_commit_that_delivered_a_late_subscription(self):
+        from task_main_inbox_test import interface, signal
+
+        self.setup_tasks('t')
+        self.add('source', interface=interface())
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.start('prior', task='source')
+        self.prepare('prior', task='source')
+        signals.put(self.sa, 'source', 'prior', signal())
+        runtime.publish(self.sa, 'publish-prior', 'source', 'prior', outcome='succeeded')
+        self.send()
+        publish = runtime.publish
+
+        def subscribe_after_finish(*args, **kwargs):
+            saved = publish(*args, **kwargs)
+            signals.subscribe(self.sb, 'subscribe-existing', 'source', 't', signal_id='data-a', initial='current')
+            return saved
+
+        with patch.object(runtime, 'publish', side_effect=subscribe_after_finish):
+            result = self.execute()
+        self.assertEqual(result['notifications']['delivered'], 1)
+        self.assertEqual(result['pending_tasks'], ['t'])
+        self.assertEqual(result['next']['commit'], result['notifications']['authority_commit'])
+        self.assertEqual(result['next']['decisions'], execution.plan(self.sb, ['t'])['decisions'])
+
     def test_signal_delivery_never_launches_consumers(self):
         self.setup_tasks('a', 'b', 'excluded')
         signals.subscribe(self.sa, 'subscribe-b', 'a', 'b')
