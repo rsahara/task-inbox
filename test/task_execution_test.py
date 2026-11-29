@@ -142,9 +142,44 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         self.setup_tasks()
         main_io.migrate(self.sa, 'main-inbox', drained=True)
         self.send()
-        self.check_recovery_during_admission(self.sa)
+        run_id = self.check_recovery_during_admission(self.sa)
+        snapshot = self.sa.snapshot()
+        selection_id = execution.operation('retry', 'select', 0)
+        allocated = snapshot.metadata(f'{CONTROL}/operations/{selection_id}.json')['result']['run_id']
+        maintenance.retire_metadata(self.sa, 't', run_id, apply=True)
+        self.assertNotIn(f'{CONTROL}/operations/start-{allocated}.json', self.sa.snapshot().entries)
 
     def test_lease_admission_can_record_a_recovery_choice_without_granting_a_run(self):
+        case = self.configured_lease()
+        self.check_recovery_during_admission(case.c.sa)
+
+    def test_concurrent_finish_returns_the_result_without_a_new_lease_clock_sample(self):
+        case = self.configured_lease()
+        store = case.c.sa
+        push = store.push
+        selection_id = execution.operation('retry', 'select', 0)
+        raced = False
+
+        def finish_before_admission_choice(ref, candidate, expected, **options):
+            nonlocal raced
+            if not raced and ref == store.ref:
+                proposal = Snapshot(store, candidate)
+                selection = proposal.json(f'{CONTROL}/operations/{selection_id}.json')
+                if selection:
+                    allocated = selection['result']['run_id']
+                    admission = proposal.json(f'{CONTROL}/operations/start-{allocated}.json', {})
+                    if admission.get('result', {}).get('finish_only'):
+                        raced = True
+                        winner = self.execute('winner', store=store)
+                        self.assertEqual(winner['steps'][0]['outcome'], 'succeeded')
+                        case.settings(clock_missing=True)
+            return push(ref, candidate, expected, **options)
+
+        with patch.object(store, 'push', side_effect=finish_before_admission_choice):
+            self.check_recovery_during_admission(store)
+        self.assertTrue(raced)
+
+    def configured_lease(self):
         case = shared.LeaseCase()
         case.setUp()
         self.addCleanup(case.doCleanups)
@@ -154,7 +189,7 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         signals.enable(store, 'signals')
         main_io.migrate(store, 'main-inbox', drained=True)
         task_io.send(store, 'input', 't', 'one', 'work', {})
-        self.check_recovery_during_admission(store)
+        return case
 
     def check_recovery_during_admission(self, store):
         start = runtime.start
@@ -177,6 +212,36 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         self.assertEqual(result['steps'], expected_steps)
         with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
             self.assertEqual(self.execute('retry', store=store, force=True)['steps'], expected_steps)
+        return run['run_id']
+
+    def test_recovered_selection_bounds_history_search_to_the_original_run(self):
+        run = self.stop_before_finish()
+        run_id = run['run_id']
+        expected_steps = [dict(task_id='t', run_id=run_id, outcome='succeeded')]
+        self.assertEqual(self.execute('retry')['steps'], expected_steps)
+        maintenance.retire_metadata(self.sa, 't', run_id, apply=True)
+        with patch.object(git_support, 'run_process', wraps=git_support.run_process) as commands:
+            self.assertEqual(self.execute('retry')['steps'], expected_steps)
+        searches = [call.args[0] for call in commands.call_args_list if '--full-history' in call.args[0]
+                    and run_id in call.args[0][-1] and '/runs/' in call.args[0][-1]]
+        self.assertTrue(searches)
+        self.assertTrue(all('^' + run['definition_commit'] in args for args in searches), searches)
+
+    def test_stopped_executor_with_an_invalid_artifact_keeps_inputs_pending(self):
+        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
+        work = self.result_file(run['run_id']).parent / 'work'
+        link = work / run['data_path'] / 'link.txt'
+        link.symlink_to('report.txt')
+        decision = execution.plan(self.sa, ['t'])['decisions'][0]
+        self.assertEqual((decision['ready'], decision['reason']), (False, 'invalid_executor_result'))
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            with self.assertRaises(execution.InvalidExecutorResult):
+                self.execute('retry')
+            self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'pending')
+            link.unlink()
+            result = self.execute('retry')
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
 
     def test_executor_finishes_remaining_inputs_when_another_runner_accepted_one(self):
         run = self.stop_before_finish(multi=True)

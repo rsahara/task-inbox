@@ -475,24 +475,26 @@ class Store:
                     guard = pending.get("guard")
                     git(self.repo, "update-ref", retention_ref, candidate)
                 else:
-                    guard = leases.guard(self, snapshot, request)
-                    snapshot.lease_guard = guard
                     if retain_result and "retained_result" in state:
-                        changes, result = {}, state["retained_result"]
+                        guard, changes, result = None, {}, state["retained_result"]
                     else:
+                        guard = leases.guard(self, snapshot, request)
+                        snapshot.lease_guard = guard
                         changes, result = apply(snapshot)
-                    if retain_result and not changes and retain_result(result):
-                        state["retained_result"] = result
-                        # A receipt-only choice changes no run or lease. The
-                        # selected run's own finish still checks its authority.
-                        guard = None
+                        if retain_result and not changes and retain_result(result):
+                            state["retained_result"] = result
+                            # A receipt-only choice changes no run or lease.
+                            # The chosen run's finish checks its own authority.
+                            guard = None
                     if guard and guard["sample"]:
                         changes[leases.clock_path(guard["policy"])] = encode({
                             key: guard["sample"][key] for key in ("clock_id", "lower_ms", "upper_ms")})
                     receipt = {"schema_version": 2, "operation_id": operation_id,
                                "request_hash": fingerprint, "result": result, "created_at": now()}
-                    if request.get('kind', '').startswith('run-') and request.get('task_id') and request.get('run_id'):
-                        receipt['scope'] = {key: request[key] for key in ('task_id', 'run_id')}
+                    if request.get('kind', '').startswith('run-'):
+                        owner = result if "retained_result" in state else request
+                        if owner.get('task_id') and owner.get('run_id'):
+                            receipt['scope'] = {key: owner[key] for key in ('task_id', 'run_id')}
                     changes[receipt_path] = encode(receipt)
                     candidate = self.commit(tip, changes, "Task operation " + request["kind"] + " " + operation_id)
                     # A journal SHA alone does not keep objects alive through

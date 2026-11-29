@@ -169,7 +169,7 @@ def workspace_changes(store, state, run, baseline, *, prefix='', include_signals
         raise TaskError("Work history or pending files cross the run's data/artifact boundary")
     changes = {}
     for path in paths:
-        if not path.startswith(prefix) or (not include_signals and path.startswith(runtime.data_prefix(run, task_id) + 'signals/')):
+        if not include_signals and path.startswith(runtime.data_prefix(run, task_id) + 'signals/'):
             continue
         target = work / path
         if target.is_symlink() or any(p.is_symlink() for p in target.parents if work in p.parents):
@@ -177,6 +177,8 @@ def workspace_changes(store, state, run, baseline, *, prefix='', include_signals
         is_file = target.is_file()
         if target.exists() and not is_file:
             raise TaskError('Run outputs must be regular files')
+        if not path.startswith(prefix):
+            continue
         entry = store.blob(target.read_bytes()) if is_file else None
         if entry and target.stat().st_mode & 0o111:
             entry = ('100755', *entry[1:])

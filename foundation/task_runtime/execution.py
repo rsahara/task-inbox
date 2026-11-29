@@ -135,7 +135,7 @@ def stopped_workspace(store, run):
 
 
 def check_recovery_outputs(store, snapshot, run, local, prepared, outcome, *, require_merge):
-    if not require_merge and (prepared or outcome != 'succeeded'):
+    if prepared and not require_merge:
         return
     baseline = main_io.published_source(store, run, snapshot=snapshot)
     if prepared:
@@ -261,8 +261,9 @@ def raise_for_stopped(decision):
         raise InvalidExecutorResult('Stopped executor result is missing or invalid; the run and its inputs are retained')
 
 
-def finish_selection(task_id, run_id):
-    return dict(task_id=task_id, run_id=run_id, finish_only=True)
+def finish_selection(snapshot, task_id, run_id):
+    run = runtime.load_run(snapshot, task_id, run_id)[2]
+    return dict(task_id=task_id, run_id=run_id, finish_only=True, definition_commit=run['definition_commit'])
 
 
 def select(store, execution_id, index, task_ids, *, condition_adapter, force, used, runner):
@@ -270,30 +271,30 @@ def select(store, execution_id, index, task_ids, *, condition_adapter, force, us
     selection_id = operation(execution_id, 'select', index)
     snapshot = store.snapshot()
     task_id = task_ids[0]
-    finish_run_id = None
+    recovery = None
     # A saved selection already synchronized its inputs. Replaying it must
     # neither admit new notifications nor reclaim a replacement worker.
     if (not (store.local / 'operations' / (selection_id + '.json')).exists()
             and not snapshot.metadata(CONTROL + '/operations/' + selection_id + '.json')):
         task, active = runtime.load_task(snapshot, task_id)
         stopped = stopped_decision(store, snapshot, task_id, task, active, runner)
-        if stopped:
-            finish_run_id = stopped.get('finish_run_id')
-        else:
+        if stopped and stopped.get('finish_run_id'):
+            recovery = finish_selection(snapshot, task_id, stopped['finish_run_id'])
+        elif not stopped:
             signals.sync(store, participant=task_id, snapshot=snapshot)
         if runtime.has_reapable_slots(snapshot, task_id):
             lifecycle.reap(store, task_id, apply=True, observer_profile='stateless')
 
     def apply(snapshot):
-        if finish_run_id:
-            return {}, finish_selection(task_id, finish_run_id)
+        if recovery:
+            return {}, recovery
         decision = plan(store, task_ids, condition_adapter=condition_adapter,
                         force=force, snapshot=snapshot, used=used, runner=runner)
         target = next((d for d in decision['decisions'] if d['ready']), None)
         if not target:
             raise_for_stopped(decision['decisions'][0])
         if target and 'finish_run_id' in target:
-            return {}, finish_selection(target['task_id'], target['finish_run_id'])
+            return {}, finish_selection(snapshot, target['task_id'], target['finish_run_id'])
         run_id = store.new_id(snapshot.commit, 'execute-', operation_prefix=None) if target else None
         return {}, dict(plan=decision, task_id=target['task_id'] if target else None, run_id=run_id)
 
@@ -441,7 +442,7 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                     if not decision['ready']:
                         raise TaskError('Execution admission changed: ' + decision['reason'])
                     if decision.get('finish_run_id'):
-                        return finish_selection(task_id, decision['finish_run_id'])
+                        return finish_selection(snapshot, task_id, decision['finish_run_id'])
 
                 try:
                     admitted = runtime.start(store, start_id, task_id, runner, run_id=run_id,
@@ -464,6 +465,9 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                 else:
                     # start releases its issuance bound. The selected run may already be retired.
                     store.issued_ids[run_id] = issued_at
+            if choice.get('finish_only'):
+                store.remember_allocation(run_id, choice['definition_commit'], operation_prefix='finish-')
+                lifetime.callback(store.issued_ids.pop, run_id, None)
             authority = store.snapshot()
             current = runtime.load_run(authority, task_id, run_id)[2]
             if not choice.get('finish_only') and (current['generation'], current['runner_id']) != (
