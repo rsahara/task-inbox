@@ -102,6 +102,18 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
                               'migrate-publications', '--confirm-writers-drained')
         self.assertEqual(json.loads(result.stdout), dict(converted=0, archived=0, blocked=[], needs_attention=False))
 
+    def test_cutover_keeps_a_matching_old_request_with_an_unknown_input_blocked(self):
+        run = self.stop_before_finish(input_results={'absent': {'status': 'succeeded'}})
+        # The old writer could freeze the result before validating its inputs.
+        with patch.object(runtime, 'finish_inputs', return_value={}):
+            path, old = self.old_preparation(run)
+        result = publication_migration.migrate(self.sa, drained=True)
+        self.assertTrue(result['needs_attention'])
+        self.assertEqual((result['converted'], result['archived']), (0, 0))
+        self.assertIn('not present', result['blocked'][0]['reason'])
+        self.assertEqual(json.loads(path.read_text()), old)
+        self.assertEqual(runtime.load_run(self.sb.snapshot(), 't', run['run_id'])[2]['status'], 'running')
+
     def test_cutover_retains_an_unverifiable_request_until_only_its_run_is_reset(self):
         run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
         rid = run['run_id']
@@ -173,6 +185,22 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
                 execution, 'select', side_effect=finish_after_selection):
             result = self.execute('new')
         self.assertEqual(result['steps'], [dict(task_id='t', run_id=rid, outcome='lost')])
+
+    def test_original_invocation_replays_a_new_callers_finish_during_its_ownership_check(self):
+        run = self.stop_before_finish()
+        check = runtime.check
+        concurrent = []
+        def finish_before_check(*args, **kwargs):
+            # Only the original invocation is paused. The new caller runs normally.
+            with patch.object(runtime, 'check', side_effect=check):
+                concurrent.append(self.execute('new-id'))
+            return check(*args, **kwargs)
+        with patch.object(runtime, 'check', side_effect=finish_before_check), patch.object(
+                lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            original = self.execute('original')
+        expected = [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')]
+        self.assertEqual(original['steps'], expected)
+        self.assertEqual([result['steps'] for result in concurrent], [expected])
 
     def test_executor_finishes_remaining_inputs_when_another_runner_accepted_one(self):
         run = self.stop_before_finish(multi=True)
@@ -987,7 +1015,7 @@ Path(context['result_path']).write_text(json.dumps(result))
                            '--expected-revision', '1', '--interface-file', str(interface))
         self.assertEqual(edited['revision'], 2)
 
-    def test_saved_finish_with_lost_reply_is_read_back_without_relaunch(self):
+    def test_saved_finish_with_lost_reply_returns_the_recorded_outcome_without_relaunch(self):
         self.setup_tasks(); self.send()
         original = runtime.publish
 
@@ -998,10 +1026,10 @@ Path(context['result_path']).write_text(json.dumps(result))
             return result
 
         with patch.object(runtime, 'publish', side_effect=lost_reply):
-            with self.assertRaisesRegex(TaskError, 'lost finish'):
-                self.execute()
+            first = self.execute()
         with patch.object(lifecycle, 'execute', side_effect=AssertionError('Worker relaunched')):
             result = self.execute(store=self.sb)
+        self.assertEqual(first['steps'], result['steps'])
         self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
         self.assertEqual(task_io.pending(self.sb, 't')['messages'], [])
 

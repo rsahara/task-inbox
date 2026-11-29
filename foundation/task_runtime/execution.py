@@ -301,12 +301,46 @@ def worker_result(path, run):
     return value
 
 
-def finish_executor(store, run, *, result_path=None, authority=None):
+def local_executor_result(store, run, plan, directory, program):
+    task_id, run_id = run['task_id'], run['run_id']
+    runtime.check(store, task_id, run_id)
+    context_path, result_path = directory / 'context.json', directory / 'result.json'
+    marker = runtime.local_state(store, task_id, run_id).with_suffix('.execution.json')
+    try:
+        record = json.loads(marker.read_text())
+        if not isinstance(record, dict):
+            raise InvalidExecutorResult('Invalid original executor state')
+    except FileNotFoundError:
+        record = None
+    except (ValueError, RecursionError):
+        raise InvalidExecutorResult('Invalid original executor state') from None
+    if run.get('execution_claim') and not (
+            record and record.get('phase') in ('claiming', 'exited', 'interrupted')
+            and matches_execution_claim(run, record)):
+        return None
+    if record is None:
+        workspace = directory / 'work'
+        runtime.prepare(store, task_id, run_id, workspace)
+        context = dict(protocol=PROTOCOL, repository=str(store.repo), remote=store.remote,
+                       branch=store.ref.removeprefix('refs/heads/'), workspace=str(workspace),
+                       transport_adapter=getattr(store.transport, 'program', None),
+                       result_path=str(result_path), run=run,
+                       task_path=runtime.root(task_id, run), input_plan=plan)
+        atomic_json(context_path, context)
+    if record is None or record.get('phase') == 'claiming':
+        record = lifecycle.execute(store, task_id, run_id, [program, str(context_path)])
+    check_exit(record)
+    return executor_result(store, run, result_path)[0]
+
+
+def finish_executor(store, run, choice, directory, program, authority):
     """Use the original result, or an outcome already committed by a concurrent finisher."""
     task_id, run_id = run['task_id'], run['run_id']
     try:
-        value = (executor_result(store, run, result_path)[0] if result_path is not None
-                 else stopped_result(store, authority, task_id, run_id))
+        if choice.get('finish_only'):
+            value = stopped_result(store, authority, task_id, run_id)
+        else:
+            value = local_executor_result(store, run, choice['plan'], directory, program)
         if value is not None:
             saved = runtime.publish(store, 'finish-' + run_id, task_id, run_id, **finish_arguments(value))
             return saved['status'], saved
@@ -362,7 +396,6 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
             if choice.get('finish_only'):
                 authority = store.snapshot()
                 current = runtime.load_run(authority, task_id, run_id)[2]
-                result_path = None
             else:
                 authority = None
                 issued_at = choice['plan']['commit']
@@ -408,36 +441,13 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                     reason, attention = 'task_not_succeeded', True
                     break
                 continue
-            if not choice.get('finish_only'):
-                runtime.check(store, task_id, run_id)
-                directory = store.local / 'executions' / digest(execution_id) / str(index)
-                context_path, result_path = directory / 'context.json', directory / 'result.json'
-                marker = runtime.local_state(store, task_id, run_id).with_suffix('.execution.json')
-                execution = json.loads(marker.read_text()) if marker.is_file() else None
-                if current.get('execution_claim') and not (
-                        execution and execution.get('phase') in ('claiming', 'exited', 'interrupted')
-                        and matches_execution_claim(current, execution)):
-                    reason, attention = 'execution_outcome_unknown', True
-                    steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
-                    break
-                if not execution:
-                    workspace = directory / 'work'
-                    runtime.prepare(store, task_id, run_id, workspace)
-                    context = dict(protocol=PROTOCOL, repository=str(store.repo), remote=store.remote,
-                                   branch=store.ref.removeprefix('refs/heads/'), workspace=str(workspace),
-                                   transport_adapter=getattr(store.transport, 'program', None),
-                                   result_path=str(result_path), run=current,
-                                   task_path=runtime.root(task_id, current), input_plan=choice['plan'])
-                    atomic_json(context_path, context)
-                if not execution or execution['phase'] == 'claiming':
-                    execution = lifecycle.execute(store, task_id, run_id, [program, str(context_path)])
-                try:
-                    check_exit(execution)
-                except StoppedExecutor:
-                    reason, attention = 'executor_failed_or_interrupted', True
-                    steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
-                    break
-            outcome, saved = finish_executor(store, current, result_path=result_path, authority=authority)
+            directory = store.local / 'executions' / digest(execution_id) / str(index)
+            try:
+                outcome, saved = finish_executor(store, current, choice, directory, program, authority)
+            except StoppedExecutor:
+                reason, attention = 'executor_failed_or_interrupted', True
+                steps.append(dict(task_id=task_id, run_id=run_id, outcome='unknown'))
+                break
             if saved:
                 delivery = saved['notifications']
             steps.append(dict(task_id=task_id, run_id=run_id, outcome=outcome))

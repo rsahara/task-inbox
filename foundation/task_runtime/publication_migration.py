@@ -36,9 +36,14 @@ def replacement(store, snapshot, operation, saved):
     if digest(original) != saved['request_hash']:
         raise TaskError('Original finish request cannot be verified')
     completion.finish(dict(run), value['outcome'], value.get('completion'))
-    if value['outcome'] == 'succeeded' and main_io.enabled(snapshot):
-        signals.check_output_evidence(store, run, saved.get('local_confirmation', {}),
-                                      source=Snapshot(store, saved['source_head']), touched=saved['touched'])
+    if main_io.enabled(snapshot):
+        local = saved.get('local_confirmation', {})
+        runtime.finish_inputs(snapshot, run, request, local)
+        if value['outcome'] == 'succeeded':
+            signals.check_output_evidence(store, run, local, source=Snapshot(store, saved['source_head']),
+                                          touched=saved['touched'])
+    elif value.get('input_results') is not None:
+        raise TaskError('Bundled input results require main inbox storage')
     return dict(saved, request=request, request_hash=digest(request))
 
 
