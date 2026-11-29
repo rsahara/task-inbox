@@ -94,7 +94,8 @@ sync, write shared refs, admit a run or start a worker. A condition adapter is t
 to be read-only. If all slots are occupied, a stopped executor with missing
 or invalid terminal evidence makes the task ineligible with reason
 `invalid_executor_result`. On a task configured for several runners, another
-runner can use a free slot while the stopped run retains its own slot.
+runner can use a free slot while the stopped run retains its own slot and any
+conflicting output. Use `--check --runner <id>` to see readiness for that runner.
 Other selected tasks are still evaluated. Executing that task reports a command error (exit
 status 1) and keeps its inputs and slot. Once the original evidence is restored,
 the same execution ID can retry the selection. Required output signal confirmations

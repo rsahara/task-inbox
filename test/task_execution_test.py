@@ -475,6 +475,41 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertNotEqual(second['steps'][0]['run_id'], original)
         self.assertEqual(runtime.load_run(self.sb.snapshot(), 't', original)[2]['status'], 'running')
 
+    def test_conflicting_original_finish_leaves_the_free_slot_for_another_runner(self):
+        self.add(max_runners=2, interface=declaration('manual'))
+        signals.enable(self.sa, 'signals')
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.script("""import json, sys
+from pathlib import Path
+context = json.loads(Path(sys.argv[1]).read_text())
+run = context['run']
+if run['runner_id'] == 'worker':
+    data = Path(context['workspace']) / run['data_path']
+    data.mkdir(parents=True, exist_ok=True)
+    (data / 'shared.txt').write_text('original')
+result = {key: run[key] for key in ('task_id', 'run_id', 'generation')}
+result.update(protocol=context['protocol'], outcome='succeeded', summary='done')
+Path(context['result_path']).write_text(json.dumps(result))
+""")
+        with patch.object(runtime, 'publish', side_effect=TaskError('stopped before finish')), self.assertRaises(TaskError):
+            self.execute('original', force=True)
+        original, = runtime.list_runs(self.sb.snapshot(), 't')
+        self.start('competing', store=self.sb)
+        work = self.prepare('competing', store=self.sb)
+        path = original['data_path'] + '/shared.txt'
+        (work / path).parent.mkdir(parents=True, exist_ok=True)
+        (work / path).write_text('competing')
+        runtime.publish(self.sb, 'finish-competing', 't', 'competing', outcome='succeeded')
+        with self.assertRaisesRegex(TaskError, 'Concurrent output'):
+            self.execute('retry-original', force=True)
+        plan = execution.plan(self.sa, ['t'], force=True, runner='fresh-runner')
+        self.assertEqual(plan['decisions'][0]['reason'], 'explicit_request')
+        result = execution.execute(self.sa, 'independent', ['t'], 'fresh-runner', str(self.worker), force=True)
+        self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
+        snapshot = self.sb.snapshot()
+        self.assertEqual(snapshot.read(path), b'competing')
+        self.assertEqual(runtime.load_run(snapshot, 't', original['run_id'])[2]['status'], 'running')
+
     def test_unrecognized_input_can_be_corrected_before_the_original_finish_is_sent(self):
         self.setup_tasks()
         main_io.migrate(self.sa, 'main-inbox', drained=True)

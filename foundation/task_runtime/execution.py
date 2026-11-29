@@ -149,10 +149,14 @@ def stopped_result(store, snapshot, task_id, run_id):
     return None
 
 
-def stopped_decision(store, snapshot, task_id, task, active):
+def stopped_decision(store, snapshot, task_id, task, active, runner):
     occupied = [slot['run_id'] for slot in active['slots'].values() if slot.get('run_id')]
+    full = len(occupied) >= task['execution']['max_runners']
     stopped = None
     for run_id in occupied:
+        # A different runner can use an empty slot independently of this finish.
+        if not full and runner and runtime.load_run(snapshot, task_id, run_id)[2]['runner_id'] != runner:
+            continue
         try:
             if stopped_result(store, snapshot, task_id, run_id):
                 return dict(ready=True, reason='finish_pending', finish_run_id=run_id)
@@ -160,13 +164,10 @@ def stopped_decision(store, snapshot, task_id, task, active):
             stopped = dict(ready=False, reason='executor_failed_or_interrupted', needs_attention=True)
         except InvalidExecutorResult:
             stopped = dict(ready=False, reason='invalid_executor_result', needs_attention=True)
-    # An unusable result occupies its own slot. Other runners can use spare capacity.
-    if len(occupied) >= task['execution']['max_runners']:
-        return stopped
-    return None
+    return stopped if full or runner else None
 
 
-def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None, used=()):
+def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None, used=(), runner=None):
     task_ids = selected_tasks(task_ids)
     program = installed(store, condition_adapter, 'Condition adapter') if condition_adapter else None
     snapshot = snapshot or store.snapshot()
@@ -174,7 +175,7 @@ def plan(store, task_ids, *, condition_adapter=None, force=False, snapshot=None,
     for task_id in task_ids:
         task, active = runtime.load_task(snapshot, task_id)
         interface = interfaces.declaration(task)
-        stopped = stopped_decision(store, snapshot, task_id, task, active)
+        stopped = stopped_decision(store, snapshot, task_id, task, active, runner)
         if stopped:
             # Recovery belongs to the original inputs. Other tasks can still
             # be planned when a stopped executor left unusable evidence.
@@ -217,7 +218,7 @@ def operation(execution_id, phase, index=None):
     return 'execute-' + digest([execution_id, phase, index])[:48]
 
 
-def select(store, execution_id, index, task_ids, *, condition_adapter, force, used):
+def select(store, execution_id, index, task_ids, *, condition_adapter, force, used, runner):
     request = dict(kind='execution-select', execution_id=execution_id, index=index)
     selection_id = operation(execution_id, 'select', index)
     snapshot = store.snapshot()
@@ -231,7 +232,7 @@ def select(store, execution_id, index, task_ids, *, condition_adapter, force, us
 
     def apply(snapshot):
         decision = plan(store, task_ids, condition_adapter=condition_adapter,
-                        force=force, snapshot=snapshot, used=used)
+                        force=force, snapshot=snapshot, used=used, runner=runner)
         target = next((d for d in decision['decisions'] if d['ready']), None)
         if not target and decision['decisions'][0].get('needs_attention'):
             # Do not freeze an idle selection while the original result needs repair.
@@ -299,14 +300,14 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
             participant = task_ids[0]
             snapshot = store.snapshot()
             task, active = runtime.load_task(snapshot, participant)
-            if stopped_decision(store, snapshot, participant, task, active):
+            if stopped_decision(store, snapshot, participant, task, active, runner):
                 # Complete the original inputs before admitting newly arrived notices.
                 delivery = dict(delivered=0, blocked=[], needs_attention=False)
             else:
                 delivery = signals.sync(store, participant=participant, snapshot=snapshot)
             try:
                 choice = select(store, execution_id, index, task_ids, condition_adapter=checker,
-                                force=force and index == 0, used=used)
+                                force=force and index == 0, used=used, runner=runner)
             except StoppedExecutor:
                 reason, attention = 'executor_failed_or_interrupted', True
                 break
@@ -333,7 +334,7 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                 def recheck(snapshot):
                     decision = plan(store, [task_id], condition_adapter=checker,
                                     force=force and index == 0 and task_id == task_ids[0],
-                                    used=used, snapshot=snapshot)['decisions'][0]
+                                    used=used, snapshot=snapshot, runner=runner)['decisions'][0]
                     if not decision['ready'] or decision.get('finish_run_id'):
                         raise TaskError('Execution admission changed: ' + decision['reason'])
 
@@ -408,7 +409,7 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
             delivery = signals.sync(store, participant=participant, snapshot=snapshot)
             if delivery.get('authority_commit'):
                 snapshot = Snapshot(store, delivery['authority_commit'])
-            remaining = plan(store, task_ids, condition_adapter=checker, used=used, snapshot=snapshot)
+            remaining = plan(store, task_ids, condition_adapter=checker, used=used, snapshot=snapshot, runner=runner)
         except (GitFailure, TaskError):
             if not steps or steps[-1]['outcome'] == 'unknown':
                 raise
