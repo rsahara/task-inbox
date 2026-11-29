@@ -150,6 +150,9 @@ class ExecutionTest(fixtures.RuntimeCase):
         self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
         path.write_text(json.dumps(dict(json.loads(valid), input_results={'absent': {'status': 'succeeded'}})))
         self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
+        invalid_text = {'one': {'status': 'succeeded', 'detail': chr(0xD800)}}
+        path.write_text(json.dumps(dict(json.loads(valid), input_results=invalid_text)))
+        self.assertEqual(readiness(), [(False, 'invalid_executor_result'), (True, 'inputs_ready')])
         path.write_bytes(valid)
         marker = runtime.local_state(self.sa, 't', run_id).with_suffix('.execution.json')
         original_marker = marker.read_bytes()

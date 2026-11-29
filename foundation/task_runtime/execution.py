@@ -219,6 +219,7 @@ def worker_result(path, run):
         if not path.is_file() or path.is_symlink() or path.stat().st_size > 262144:
             raise InvalidExecutorResult('Executor must write a bounded result file before returning success')
         value = json.loads(path.read_text())
+        encode(value)  # Result data must fit the runtime's UTF-8 representation.
     except (OSError, ValueError, RecursionError):
         raise InvalidExecutorResult('Executor must supply a readable JSON result for the original run') from None
     if (not isinstance(value, dict) or value.get('protocol') != PROTOCOL

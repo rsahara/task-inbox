@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from task_runtime_test import ROOT, RuntimeCase
-from task_runtime import lifecycle, runtime, task_io
+from task_runtime import lifecycle, main_io, runtime, task_io
 from task_runtime.store import TaskError
 
 
@@ -154,6 +154,7 @@ class ScenarioTests(RuntimeCase):
 
     def test_scenario2_drains_messages_added_while_forwarding(self):
         self.add_pair()
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
         payloads = {f'item-{i}': {'value': i, 'text': f'入力{i}'} for i in range(1, 5)}
         for key in ('item-1', 'item-2'):
             task_io.send(self.sb, 'send-' + key, 'task-a', key, 'input', payloads[key])

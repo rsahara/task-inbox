@@ -40,6 +40,18 @@ class TaskIOTest(fixtures.RuntimeCase):
         self.assertIsNone(reader.remote_tip(run['heartbeat_ref']))
         self.assertEqual(reader.snapshot().json('.task-system/config.json')['authority_ref'], store.ref)
 
+    def test_legacy_git_only_forward_leaves_both_refs_untouched(self):
+        self.add(recovery_mode='git_only')
+        self.add('target')
+        self.send()
+        self.start()
+        before = self.sa.fetch()
+        with self.assertRaisesRegex(TaskError, 'requires schema 11'):
+            task_io.forward(self.sa, 'transfer', 't', 'r', 'one', 'target', 'one', 'work', {})
+        self.assertEqual(self.sb.fetch(), before)
+        self.assertIsNone(self.sb.remote_tip('refs/heads/task-io/target/inbox'))
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'pending')
+
     def test_legacy_forward_keeps_the_input_until_the_exact_destination_is_visible(self):
         from task_runtime import signals
         self.setup_io()

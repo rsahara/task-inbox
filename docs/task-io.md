@@ -153,9 +153,11 @@ the run. A replacement run uses its own operation ID and the same destination
 message ID. On legacy separate refs, forwarding verifies the immutable
 destination message before acknowledging the source. If the sender stops
 between these writes, retry with the same destination ID and payload.
-The `fenced_lease` and `generation_timeout` policies require schema 11 for
-forwarding: their ownership check applies to the main update, and a separate
-legacy inbox ref can otherwise accept a delayed write after revocation.
+A legacy forward requires manual recovery and settlement of the sender's
+in-flight operations before takeover. The `git_only`, `fenced_lease` and
+`generation_timeout` policies require schema 11 for forwarding. They can
+revoke a sender while it is still running, and only the joint main update can
+check ownership when the destination message becomes visible.
 Ordinary sends use the successful push response in either format.
 
 Under schema 11, `io complete` writes the accepted receipt in one authority

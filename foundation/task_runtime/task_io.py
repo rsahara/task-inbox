@@ -348,12 +348,11 @@ def forward(store, operation_id, task_id, run_id, message_id, destination_task,
             return changes, receipt
         return store.transact(operation_id, request, accept, accept_push=True)
 
-    # Timed recovery can revoke a still-running sender. Its transport fences
-    # the authority ref, not the independent legacy destination inbox.
-    from . import leases
+    # Automatic recovery can revoke a still-running sender. The independent
+    # legacy destination ref cannot check the source's authority generation.
     run = runtime.load_run(authority, task_id, run_id)[2]
-    if run['execution']['recovery_mode'] in leases.MODES:
-        raise TaskError('Forwarding under this timed recovery policy requires schema 11 main inbox storage')
+    if run['execution']['recovery_mode'] != 'manual':
+        raise TaskError('Forwarding with automatic ownership recovery requires schema 11 main inbox storage')
 
     def deliver(snapshot):
         # Legacy destination inboxes are separate append-only refs. Check the
