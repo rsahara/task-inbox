@@ -37,6 +37,15 @@ class MainInboxTest(RuntimeCase):
     def finish(self, rid, **kwargs):
         return runtime.publish(self.sa, 'finish-' + rid, 'source', rid, outcome='succeeded', **kwargs)
 
+    def test_finish_accepts_a_workspace_path_with_trailing_space(self):
+        self.start('with-space', task='source')
+        work = self.base / 'workspace '
+        runtime.prepare(self.sa, 'source', 'with-space', work)
+        artifact = 'tasks/source/data/report.txt'
+        self.output(work, artifact, b'published')
+        self.assertEqual(self.finish('with-space')['status'], 'succeeded')
+        self.assertEqual(self.sb.snapshot().read(artifact), b'published')
+
     def test_output_merge_distinguishes_content_conflicts_from_git_failures(self):
         entries = [self.sa.blob(value) for value in (b'base\n', b'current\n', b'submitted\n')]
         path = 'tasks/source/data/report.txt'

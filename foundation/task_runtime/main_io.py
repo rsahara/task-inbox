@@ -147,7 +147,7 @@ def workspace_changes(store, state, run, baseline, *, prefix='', include_signals
     work = Path(state['path'])
     if (not state.get('prepared') or state['generation'] != run['generation'] or
             work.is_symlink() or not work.is_dir() or
-            git(work, 'rev-parse', '--show-toplevel') != str(work.resolve())):
+            git(work, 'rev-parse', '--show-toplevel', strip=False).removesuffix('\n') != str(work.resolve())):
         raise TaskError('Workspace is not prepared for this run')
     if not git(work, 'merge-base', '--is-ancestor', run['definition_commit'], 'HEAD', predicate=True):
         raise TaskError('Workspace definition ancestry changed')
