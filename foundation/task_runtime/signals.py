@@ -295,27 +295,31 @@ def after_publication(store, task_id, authority, result, receipt_observed):
     from . import main_io
     from .store import GitFailure, Snapshot
     from .transport import TransportError
-    if not enabled(authority):
-        return sync(store, task_id=task_id, snapshot=authority)
-    if not main_io.enabled(authority):
+    saved = dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
+    if result.get('main_inbox_protocol') == 1:
+        return saved
+    pending = dict(required=True, delivered=None, blocked=[], needs_attention=True, pending=True)
+    try:
+        if not enabled(authority):
+            return sync(store, task_id=task_id, snapshot=authority)
+        if main_io.enabled(authority):
+            return saved
         commit = result['authority_commit']
-        pending = dict(required=True, delivered=None, blocked=[], needs_attention=True, pending=True)
-        try:
-            # A replay already read the main that contains this publication and its current routes.
-            if not receipt_observed:
-                candidate = Snapshot(store, commit)
-                routes = candidate.json(SUBSCRIPTIONS, {}).get('subscriptions', [])
-                if not any(route['task_id'] == task_id for route in routes) or not catalog(candidate, task_id):
-                    return dict(required=False, delivered=0, blocked=[], needs_attention=False)
-                authority = store.snapshot()
-                if not store.contains(authority.commit, commit):
-                    return pending
-            if not main_io.enabled(authority):
-                delivery = sync(store, task_id=task_id, snapshot=authority)
-                return require_delivery(delivery)
-        except (GitFailure, TransportError):
-            return pending
-    return dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
+        # A replay already read the main that contains this publication and its current routes.
+        if not receipt_observed:
+            candidate = Snapshot(store, commit)
+            routes = candidate.json(SUBSCRIPTIONS, {}).get('subscriptions', [])
+            if not any(route['task_id'] == task_id for route in routes) or not catalog(candidate, task_id):
+                return dict(required=False, delivered=0, blocked=[], needs_attention=False)
+            authority = store.snapshot()
+            if not store.contains(authority.commit, commit):
+                return pending
+        if not main_io.enabled(authority):
+            delivery = sync(store, task_id=task_id, snapshot=authority)
+            return require_delivery(delivery)
+    except (GitFailure, TransportError, OSError):
+        return pending
+    return saved
 
 
 def startup_sync(store, task_id):

@@ -189,6 +189,26 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         self.assertEqual(result['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
         self.assertTrue(result['next']['pending'])
 
+    def test_successful_finish_uses_saved_notices_without_rereading_configuration(self):
+        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
+        run_id = run['run_id']
+        value = execution.worker_result(self.result_file(run_id), run)
+        push = self.sa.push
+        unavailable = GitFailure('Git reads stopped after push', dict(definite_rejection=False))
+
+        def push_before_reads_fail(ref, candidate, expected, **options):
+            answer = push(ref, candidate, expected, **options)
+            if ref == self.sa.ref:
+                enabled.side_effect = unavailable
+            return answer
+
+        with patch.object(signals, 'enabled', wraps=signals.enabled) as enabled, patch.object(
+                self.sa, 'push', side_effect=push_before_reads_fail):
+            saved = runtime.publish(self.sa, 'finish-' + run_id, 't', run_id, **execution.finish_arguments(value))
+        self.assertEqual(saved['status'], 'succeeded')
+        self.assertEqual(saved['notifications'], dict(delivered=0, blocked=[], needs_attention=False))
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
+
     def test_recovery_selection_keeps_the_run_when_another_caller_finishes_first(self):
         run = self.stop_before_finish()
         expected_steps = [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')]
