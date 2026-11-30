@@ -336,7 +336,8 @@ def _retire_metadata(store, task_id, run_id, *, apply):
         request = dict(kind='run-cleanup', task_id=task_id, run_id=run_id,
                        generation=run['generation'], metadata_only=True)
         guard = leases.guard(store, snapshot, request)
-        candidate = store.commit(snapshot.commit, changes, 'Retire execution metadata ' + task_id + '/' + run_id)
+        candidate = store.commit(snapshot.commit, changes, 'Retire execution metadata ' + task_id + '/' + run_id,
+                                 base_entries=snapshot.entries)
         pin = 'refs/task-runtime-cleanup/' + store.local.name
         git(store.repo, 'update-ref', pin, candidate)
         try:

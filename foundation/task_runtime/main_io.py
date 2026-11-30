@@ -196,10 +196,12 @@ def preview_store(store):
     objects = (store.repo / git(store.repo, 'rev-parse', '--git-path', 'objects')).resolve()
     with tempfile.TemporaryDirectory(prefix='task-inbox-preview-') as directory:
         git(directory, 'init', '--bare', '--object-format=' + object_format)
+        git(directory, 'config', 'user.name', 'Task Inbox preview')
+        git(directory, 'config', 'user.email', 'preview@task-inbox.invalid')
         info = Path(directory) / 'objects/info'
         (info / 'source').symlink_to(objects, target_is_directory=True)
         (info / 'alternates').write_text('info/source\n', encoding='utf-8')
-        yield Store(directory, store.remote, store.ref.removeprefix('refs/heads/'))
+        yield Store(directory, store.remote, store.ref.removeprefix('refs/heads/'), transport_adapter=False)
 
 
 def project_changes(store, snapshot, changes):
@@ -221,11 +223,9 @@ def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=Tr
     # The tree is relative to the accepted baseline. Keep earlier attempts
     # reachable too, so an unaccepted push can still replay after local GC.
     previous = git(store.repo, 'for-each-ref', '--format=%(objectname)', ref)
-    parents = ['-p', baseline.commit]
-    if previous and previous != baseline.commit:
-        parents += ['-p', previous]
-    commit = git(store.repo, 'commit-tree', store.tree(baseline.commit, changes), *parents,
-                 input='Snapshot explicitly submitted task output ' + run_id + '\n')
+    commit = store.commit(baseline.commit, changes, 'Snapshot explicitly submitted task output ' + run_id,
+                          previous=previous if previous and previous != baseline.commit else None,
+                          base_entries=baseline.entries)
     git(store.repo, 'update-ref', ref, commit)
     return Snapshot(store, commit), set(changes)
 

@@ -877,7 +877,8 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         report = self.result_file(run['run_id']).parent / 'work' / run['data_path'] / 'report.txt'
         blob = self.git(self.a, 'hash-object', str(report))
         self.assertEqual(git_support.git(self.a, 'cat-file', '--batch-check', input=blob + '\n'), blob + ' missing')
-        decision = execution.plan(self.sa, ['t'], force=True, runner='new-runner')['decisions'][0]
+        with patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1'):
+            decision = execution.plan(self.sa, ['t'], force=True, runner='new-runner')['decisions'][0]
         self.assertEqual(decision['reason'], 'finish_pending')
         self.assertEqual(git_support.git(self.a, 'cat-file', '--batch-check', input=blob + '\n'), blob + ' missing')
         with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
