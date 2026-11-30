@@ -120,7 +120,7 @@ def stopped_workspace(store, run):
         if record.get('phase') not in ('exited', 'interrupted'):
             return None
         local = json.loads(state.read_text())
-    except (OSError, ValueError, RecursionError):
+    except (FileNotFoundError, ValueError, RecursionError):
         raise InvalidExecutorResult('Cannot read the original executor state') from None
     if not isinstance(local, dict) or not isinstance(local.get('path'), str):
         raise InvalidExecutorResult('Invalid original executor state')
@@ -178,7 +178,7 @@ def stopped_result(store, snapshot, task_id, run_id, *, require_merge=False):
             runtime.finish_inputs(snapshot, run, request, prepared['local_confirmation'] if prepared else local)
         elif value.get('input_results') is not None:
             raise TaskError('Bundled input results require main inbox storage')
-    except (TaskError, GitFailure, OSError, KeyError, TypeError, ValueError, RecursionError) as error:
+    except (TaskError, KeyError, TypeError, ValueError, RecursionError) as error:
         raise InvalidExecutorResult(str(error)) from error
     return value
 
@@ -329,7 +329,7 @@ def worker_result(path, run):
             raise InvalidExecutorResult('Executor must write a bounded result file before returning success')
         value = json.loads(path.read_text())
         encode(value)  # Result data must fit the runtime's UTF-8 representation.
-    except (OSError, ValueError, RecursionError):
+    except (FileNotFoundError, ValueError, RecursionError):
         raise InvalidExecutorResult('Executor must supply a readable JSON result for the original run') from None
     if (not isinstance(value, dict) or value.get('protocol') != PROTOCOL
             or type(value.get('generation')) is not int

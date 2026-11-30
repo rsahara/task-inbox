@@ -720,9 +720,20 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
     operation_path = store.local / "publications" / (identity(operation_id) + ".json")
     from . import main_io
     with store.lock(state_path.with_suffix(".lock")):
+        preparation = read_preparation(operation_path) if pending_inputs_only else None
+        if preparation is not None:
+            # The generic executor may have read its result before another
+            # caller froze this finish. The frozen request owns the replay.
+            saved = preparation['request']
+            bound = ('kind', 'task_id', 'run_id', 'discard_output', 'pending_inputs_only')
+            if any(saved.get(key) != request.get(key) for key in bound):
+                raise TaskError('Operation ID was already used for another publication')
+            request = saved
+            outcome, summary = request['outcome'], request['summary']
+            completion_record = request.get('completion')
         snapshot = store.snapshot()
         authority_inbox = main_io.enabled(snapshot)
-        if input_results is not None and not authority_inbox:
+        if request.get('input_results') is not None and not authority_inbox:
             raise TaskError('Bundled input results require main inbox storage')
         receipt_path = CONTROL + "/operations/" + operation_id + ".json"
         receipt = snapshot.metadata(receipt_path)
@@ -731,7 +742,8 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 raise TaskError("Operation ID was already used for another request")
             return dict(receipt["result"], operation_id=operation_id, committed=True,
                         authority_commit=snapshot.introduced_at(receipt_path)), snapshot, True
-        preparation = prepared_publication(store, operation_path, request)
+        if not pending_inputs_only:
+            preparation = prepared_publication(store, operation_path, request)
         if preparation is not None:
             if preparation['request_hash'] != digest(request):
                 run = check(store, task_id, run_id, snapshot=snapshot)

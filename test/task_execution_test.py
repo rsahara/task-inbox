@@ -114,6 +114,27 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         self.assertEqual(original['steps'], expected)
         self.assertEqual([result['steps'] for result in concurrent], [expected])
 
+    def test_recovery_replays_the_request_frozen_by_a_concurrent_caller(self):
+        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
+        original_publish = runtime.publish
+        raced = False
+
+        def prepare_before_publish(store, operation_id, task_id, run_id, **options):
+            nonlocal raced
+            raced = True
+            frozen = dict(options, input_results={'one': {'status': 'failed'}})
+            with patch.object(store, 'transact', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                original_publish(store, operation_id, task_id, run_id, **frozen)
+            return original_publish(store, operation_id, task_id, run_id, **options)
+
+        with patch.object(runtime, 'publish', side_effect=prepare_before_publish), patch.object(
+                lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            result = self.execute('retry')
+        self.assertTrue(raced)
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
+        status = task_io.status(self.sb, 't', 'one')
+        self.assertEqual(status['receipt']['result'], {'status': 'failed'})
+
     def test_recovery_selection_keeps_the_run_when_another_caller_finishes_first(self):
         run = self.stop_before_finish()
         expected_steps = [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')]
@@ -802,6 +823,18 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
         self.assertNotEqual(result['steps'][0]['run_id'], run['run_id'])
         self.assertEqual(runtime.load_run(self.sb.snapshot(), 't', run['run_id'])[2]['status'], 'running')
+
+    def test_recovery_io_failure_does_not_start_a_worker_in_a_free_slot(self):
+        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}}, multi=True)
+        with patch.object(main_io, 'preview_store', side_effect=OSError('preview unavailable')), patch.object(
+                lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            with self.assertRaisesRegex(OSError, 'preview unavailable'):
+                execution.execute(self.sa, 'retry', ['t'], 'new-runner', str(self.worker), force=True)
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'pending')
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            result = execution.execute(self.sa, 'retry', ['t'], 'new-runner', str(self.worker), force=True)
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
 
     def test_recovery_preserves_a_signal_added_by_another_run(self):
         from task_main_inbox_test import signal
