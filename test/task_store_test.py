@@ -149,6 +149,16 @@ class StoreTest(RuntimeCase):
         self.assertFalse(any(set(cmd) & {'mktree', 'commit-tree', 'checkout', 'worktree',
                                         'read-tree', 'update-index'} for cmd in argv))
 
+    def test_commit_reads_only_affected_directories_without_a_base_snapshot(self):
+        base = self.sa.commit(None, {'data/run/report.txt': b'original', 'other/untouched.txt': b'saved'}, 'Root')
+        with patch.object(git_support, 'run_process', wraps=git_support.run_process) as commands:
+            candidate = self.sa.commit(base, {'data/run/report.txt': b'updated'}, 'Update')
+        tree_reads = [call.args[0] for call in commands.call_args_list if 'ls-tree' in call.args[0]]
+        self.assertFalse(any('-r' in command for command in tree_reads))
+        snapshot = Snapshot(self.sa, candidate)
+        self.assertEqual(snapshot.read('data/run/report.txt'), b'updated')
+        self.assertEqual(snapshot.read('other/untouched.txt'), b'saved')
+
     def test_commit_keeps_snapshot_parents_and_exact_staged_mode(self):
         base = self.sa.commit(None, {'dir/original': b'original'}, 'Root')
         previous = self.sa.commit(base, {'private': b'previous'}, 'Previous snapshot')

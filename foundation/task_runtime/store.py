@@ -89,6 +89,45 @@ def refs_overlap(left, right):
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
+def _tree_entries(repo, tree, *, recursive=False):
+    if not tree:
+        return {}
+    options = ("-r", "-z") if recursive else ("-z",)
+    raw = git(repo, "ls-tree", *options, tree, binary=True)
+    entries = {}
+    for row in raw.split(b"\0"):
+        if row:
+            header, path = row.split(b"\t", 1)
+            mode, kind, oid = header.decode().split()
+            entries[path.decode()] = (mode, kind, oid)
+    return entries
+
+
+def _affected_entries(repo, tree, paths):
+    """Read the existing leaves needed for change and collision checks."""
+    if not tree or not paths:
+        return {}
+    groups = {}
+    for path in paths:
+        head, _, tail = path.partition("/")
+        groups.setdefault(head, []).append(tail)
+    existing = _tree_entries(repo, tree)
+    affected = {}
+    for name, tails in groups.items():
+        entry = existing.get(name)
+        if entry is None:
+            continue
+        _, kind, oid = entry
+        if kind != "tree":
+            affected[name] = entry
+            continue
+        # If the directory itself is changed, check every leaf it may lose.
+        children = (_tree_entries(repo, oid, recursive=True) if "" in tails else
+                    _affected_entries(repo, oid, tails))
+        affected.update((name + "/" + path, leaf) for path, leaf in children.items())
+    return affected
+
+
 def _planned_changes(existing, changes):
     """Resolve explicit deletions before checking file/directory replacements."""
     paths = sorted(existing)
@@ -188,13 +227,7 @@ def local_lock(path, timeout=10, *, shared=False):
 class Snapshot:
     def __init__(self, store, commit):
         self.store, self.commit = store, commit
-        raw = git(store.repo, "ls-tree", "-r", "-z", commit, binary=True) if commit else b""
-        self.entries = {}
-        for row in raw.split(b"\0"):
-            if row:
-                header, path = row.split(b"\t", 1)
-                mode, kind, oid = header.decode().split()
-                self.entries[path.decode()] = (mode, kind, oid)
+        self.entries = _tree_entries(store.repo, commit, recursive=True)
 
     def read(self, path, default=None):
         item = self.entries.get(path)
@@ -373,7 +406,7 @@ class Store:
         if previous is not None and (not parent or not re.fullmatch(oid_pattern, previous)):
             raise TaskError("Invalid previous snapshot commit")
 
-        existing = Snapshot(self, parent).entries if base_entries is None else base_entries
+        existing = _affected_entries(self.repo, parent, changes) if base_entries is None else base_entries
         deleted, added = _planned_changes(existing, changes)
         expected = dict.fromkeys(deleted)
         # Delete the explicitly named subtree in one command even if it
