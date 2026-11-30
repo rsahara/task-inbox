@@ -59,12 +59,13 @@ def catalog(snapshot, task_id, *, include_ended=True):
     prefix = path(snapshot, task_id)
     result = {}
     for name in sorted(p for p in snapshot.entries if p.startswith(prefix) and p.endswith('.json')):
-        value = validate(snapshot.json(name), task_id)
+        data = snapshot.read(name)
+        value = validate(json.loads(data), task_id)
         if value['id'] in result:
             raise TaskError('Duplicate signal ID')
         if not include_ended and value['status'] != 'active':
             continue
-        result[value['id']] = dict(value=value, path=name, sha256=hashlib.sha256(snapshot.read(name)).hexdigest())
+        result[value['id']] = dict(value=value, path=name, sha256=hashlib.sha256(data).hexdigest())
     return result
 
 
@@ -212,7 +213,7 @@ def confirmed_value(store, task_id, run_id, signal_id):
     return value
 
 
-def publication(snapshot, run, source, touched, operation_id):
+def publication(snapshot, run, source, touched):
     """Validate owned signal updates inside the publication transaction."""
     if not enabled(snapshot):
         return {}
@@ -251,8 +252,11 @@ def sync(store, *, task_id=None, participant=None, snapshot=None):
             return changes, dict(required=bool(count), delivered=count, blocked=[], needs_attention=False)
         # The request binds the snapshot and source filter; replay never invents a delivery.
         operation = 'signal-sync-' + digest([snapshot.commit, task_id, participant])[:48]
-        return store.transact(operation, dict(kind='signal-sync', task_id=task_id, participant=participant,
-                                              observed=snapshot.commit), apply, accept_push=True)
+        result, current, replayed = store.transact(operation, dict(kind='signal-sync', task_id=task_id,
+            participant=participant, observed=snapshot.commit), apply, accept_push=True, include_commit=True,
+            with_snapshot=True)
+        result['snapshot_commit'] = current.commit if replayed else result['authority_commit']
+        return result
     if not enabled(snapshot):
         return dict(required=False, delivered=0, blocked=[], needs_attention=False)
     subscriptions = snapshot.json(SUBSCRIPTIONS, {'subscriptions': []})['subscriptions']
@@ -291,27 +295,31 @@ def after_publication(store, task_id, authority, result, receipt_observed):
     from . import main_io
     from .store import GitFailure, Snapshot
     from .transport import TransportError
-    if not enabled(authority):
-        return sync(store, task_id=task_id, snapshot=authority)
-    if not main_io.enabled(authority):
+    saved = dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
+    if result.get('main_inbox_protocol') == 1:
+        return saved
+    pending = dict(required=True, delivered=None, blocked=[], needs_attention=True, pending=True)
+    try:
+        if not enabled(authority):
+            return sync(store, task_id=task_id, snapshot=authority)
+        if main_io.enabled(authority):
+            return saved
         commit = result['authority_commit']
-        pending = dict(required=True, delivered=None, blocked=[], needs_attention=True, pending=True)
-        try:
-            # A replay already read the main that contains this publication and its current routes.
-            if not receipt_observed:
-                candidate = Snapshot(store, commit)
-                routes = candidate.json(SUBSCRIPTIONS, {}).get('subscriptions', [])
-                if not any(route['task_id'] == task_id for route in routes) or not catalog(candidate, task_id):
-                    return dict(required=False, delivered=0, blocked=[], needs_attention=False)
-                authority = store.snapshot()
-                if not store.contains(authority.commit, commit):
-                    return pending
-            if not main_io.enabled(authority):
-                delivery = sync(store, task_id=task_id, snapshot=authority)
-                return require_delivery(delivery)
-        except (GitFailure, TransportError):
-            return pending
-    return dict(delivered=result.get('notifications_saved', 0), blocked=[], needs_attention=False)
+        # A replay already read the main that contains this publication and its current routes.
+        if not receipt_observed:
+            candidate = Snapshot(store, commit)
+            routes = candidate.json(SUBSCRIPTIONS, {}).get('subscriptions', [])
+            if not any(route['task_id'] == task_id for route in routes) or not catalog(candidate, task_id):
+                return dict(required=False, delivered=0, blocked=[], needs_attention=False)
+            authority = store.snapshot()
+            if not store.contains(authority.commit, commit):
+                return pending
+        if not main_io.enabled(authority):
+            delivery = sync(store, task_id=task_id, snapshot=authority)
+            return require_delivery(delivery)
+    except (GitFailure, TransportError, OSError):
+        return pending
+    return saved
 
 
 def startup_sync(store, task_id):
@@ -437,7 +445,7 @@ def is_superseded(message, cutoffs):
     return False
 
 
-def delivery_changes(snapshot, *, task_id=None, participant=None, run=None, confirmed=()):
+def delivery_changes(snapshot, *, task_id=None, participant=None, run=None, confirmed=None):
     """Append all selected inbox messages inside the producer's main transaction."""
     from . import main_io
     config = snapshot.json(SUBSCRIPTIONS, {'subscriptions': []})
@@ -450,15 +458,16 @@ def delivery_changes(snapshot, *, task_id=None, participant=None, run=None, conf
         if participant is not None and participant not in (owner, consumer):
             continue
         trigger = route.get('on', 'change')
-        if trigger == 'run' and run is None:
-            continue  # Run events are never inferred from the latest state.
-        if owner not in catalogs:
-            catalogs[owner] = catalog(snapshot, owner)
-        for record in catalogs[owner].values():
-            value = record['value']
-            if route.get('signal_id') is not None and route['signal_id'] != value['id']:
+        if trigger == 'run':
+            if run is None or not confirmed:
                 continue
-            if trigger == 'run' and value['id'] not in confirmed:
+            values = confirmed.values()
+        else:
+            if owner not in catalogs:
+                catalogs[owner] = catalog(snapshot, owner)
+            values = (record['value'] for record in catalogs[owner].values())
+        for value in values:
+            if route.get('signal_id') is not None and route['signal_id'] != value['id']:
                 continue
             if trigger == 'change' and value['revision'] <= route.get('after_revision', 0):
                 continue
@@ -468,40 +477,49 @@ def delivery_changes(snapshot, *, task_id=None, participant=None, run=None, conf
     return changes, count
 
 
-def finish_changes(store, snapshot, source, run, outcome, changes, local):
-    """Validate required outputs and atomically publish only successful signals."""
+def confirmed_values(values, fingerprints):
+    confirmed = {}
+    for sid, fingerprint in fingerprints.items():
+        value = values.get(sid, {}).get('value')
+        if value is None or digest(value) != fingerprint:
+            raise TaskError('Confirmed signal changed after submission')
+        confirmed[sid] = value
+    return confirmed
+
+
+def check_output_evidence(store, run, local, *, source, touched):
+    """Check the confirmed bytes before a finish can bind its source."""
     from . import interfaces
     from .store import Snapshot
+    task_id = run['task_id']
     definition = Snapshot(store, run['definition_commit'])
-    task = runtime.load_task(definition, run['task_id'])[0]
-    interface = interfaces.declaration(task)
-    prefix = path(snapshot, run['task_id'])
-    confirmed = local.get('confirmed_signals', {})
+    task = runtime.load_task(definition, task_id)[0]
+    interfaces.require_outputs(task, local)
+    confirmed = confirmed_values(catalog(source, task_id), local.get('confirmed_signals', {}))
+    prefix = runtime.data_prefix(run, task_id) + 'signals/'
+    for value in confirmed.values():
+        interfaces.output(task, value)
+    for name in touched:
+        if name.startswith(prefix):
+            value = source.json(name)
+            if value is None and name.endswith('.json'):
+                raise TaskError('Retain ended signal records; physical deletion is unsupported')
+            if value is not None and value['id'] not in confirmed:
+                raise TaskError('Publish signals through signal put to confirm this run')
+
+
+def finish_changes(store, snapshot, source, run, outcome, changes, local):
+    """Atomically deliver the confirmed signals of a successful finish."""
+    from . import main_io
     if outcome != 'succeeded':
+        prefix = path(snapshot, run['task_id'])
         for name in list(changes):
             if name.startswith(prefix):
                 del changes[name]
         return {}, 0
-    values = catalog(source, run['task_id'])
-    if interface['schema_version'] == 2:
-        for output in interface['signals']['writes']:
-            if output.get('required') and output['id'] not in confirmed:
-                raise TaskError('Required output signal was not confirmed by this run')
-    for sid, fingerprint in confirmed.items():
-        value = values.get(sid, {}).get('value')
-        if value is None or digest(value) != fingerprint:
-            raise TaskError('Confirmed signal changed after submission')
-        interfaces.output(task, value)
-    for name in changes:
-        if name.startswith(prefix):
-            value = source.json(name)
-            if value is not None and value['id'] not in confirmed:
-                raise TaskError('Publish signals through signal put to confirm this run')
-    projected = Snapshot(store, snapshot.commit)
-    projected.entries = dict(snapshot.entries)
-    for name, entry in changes.items():
-        if entry is None:
-            projected.entries.pop(name, None)
-        else:
-            projected.entries[name] = entry if isinstance(entry, tuple) else store.blob(entry)
-    return delivery_changes(projected, task_id=run['task_id'], run=run, confirmed=confirmed)
+    task_id = run['task_id']
+    fingerprints = local.get('confirmed_signals', {})
+    confirmed = confirmed_values(catalog(source, task_id), fingerprints) if fingerprints else {}
+    projected = main_io.project_changes(store, snapshot, changes)
+    publication(snapshot, run, projected, changes)
+    return delivery_changes(projected, task_id=task_id, run=run, confirmed=confirmed)

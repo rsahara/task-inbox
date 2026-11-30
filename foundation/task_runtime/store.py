@@ -446,7 +446,7 @@ class Store:
         return self.transport.push(ref, candidate, expected)
 
     def transact(self, operation_id, request, apply, *, initialize=False, attempt_ref=None, retry_unconfirmed=False,
-                 accept_push=False, include_commit=False, with_snapshot=False):
+                 accept_push=False, include_commit=False, with_snapshot=False, retain_result=None):
         from . import leases
         from .transport import TransportError
         identity(operation_id, "operation ID")
@@ -457,8 +457,13 @@ class Store:
         fingerprint = digest(request)
         def confirmed_result(state, receipt, commit, observed, *, receipt_observed=True):
             state.update(done=True, receipt=receipt)
-            atomic_json(journal, state)
-            git(self.repo, "update-ref", "-d", retention_ref)
+            try:
+                atomic_json(journal, state)
+                git(self.repo, "update-ref", "-d", retention_ref)
+            except (GitFailure, OSError):
+                if not accept_push:
+                    raise
+                # A later call can reconcile the receipt and clear any pin.
             self.issued_ids.pop(operation_id, None)
             self.issued_receipts.pop(receipt_path, None)
             self.issued_receipts.pop(reservation_path, None)
@@ -532,16 +537,26 @@ class Store:
                     guard = pending.get("guard")
                     git(self.repo, "update-ref", retention_ref, candidate)
                 else:
-                    guard = leases.guard(self, snapshot, request)
-                    snapshot.lease_guard = guard
-                    changes, result = apply(snapshot)
+                    if retain_result and "retained_result" in state:
+                        guard, changes, result = None, {}, state["retained_result"]
+                    else:
+                        guard = leases.guard(self, snapshot, request)
+                        snapshot.lease_guard = guard
+                        changes, result = apply(snapshot)
+                        if retain_result and not changes and retain_result(result):
+                            state["retained_result"] = result
+                            # A receipt-only choice changes no run or lease.
+                            # The chosen run's finish checks its own authority.
+                            guard = None
                     if guard and guard["sample"]:
                         changes[leases.clock_path(guard["policy"])] = encode({
                             key: guard["sample"][key] for key in ("clock_id", "lower_ms", "upper_ms")})
                     receipt = {"schema_version": 2, "operation_id": operation_id,
                                "request_hash": fingerprint, "result": result, "created_at": now()}
-                    if request.get('kind', '').startswith('run-') and request.get('task_id') and request.get('run_id'):
-                        receipt['scope'] = {key: request[key] for key in ('task_id', 'run_id')}
+                    if request.get('kind', '').startswith('run-'):
+                        owner = result if "retained_result" in state else request
+                        if owner.get('task_id') and owner.get('run_id'):
+                            receipt['scope'] = {key: owner[key] for key in ('task_id', 'run_id')}
                     changes[receipt_path] = encode(receipt)
                     candidate = self.commit(tip, changes, "Task operation " + request["kind"] + " " + operation_id,
                                             base_entries=snapshot.entries)

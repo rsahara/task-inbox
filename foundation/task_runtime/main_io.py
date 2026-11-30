@@ -1,9 +1,10 @@
 """Schema 11: authority-resident inboxes, events and accepted input results."""
+from contextlib import contextmanager
 from pathlib import Path
 import tempfile
 
 from . import layout, runtime
-from .store import CONTROL, Snapshot, TaskError, digest, encode, identity, git
+from .store import CONTROL, Snapshot, Store, TaskError, digest, encode, identity, git, safe_path
 
 
 def enabled(snapshot):
@@ -32,7 +33,7 @@ def append(snapshot, task_id, message, changes=None):
     return {} if old is not None else {path: encode(message)}
 
 
-def complete_changes(snapshot, task_id, run, results):
+def complete_changes(snapshot, task_id, run, results, *, pending_only=False):
     from . import task_io
     if not isinstance(results, dict):
         raise TaskError('Input results must map captured message IDs to verified results')
@@ -47,7 +48,7 @@ def complete_changes(snapshot, task_id, run, results):
         path = task_io.receipt_path(task_id, mid, snapshot)
         previous = snapshot.json(path)
         if previous:
-            if previous['message_sha256'] != digest(source) or previous['result'] != value:
+            if previous['message_sha256'] != digest(source) or (not pending_only and previous['result'] != value):
                 raise TaskError('Message already completed with a different result')
             continue
         changes[path] = encode(dict(schema_version=2, task_id=task_id, message_id=mid,
@@ -140,10 +141,13 @@ def migrate(store, operation_id, *, drained=False, subscriptions=None):
     return store.transact(operation_id, request, apply)
 
 
-def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=True):
-    """Capture explicitly published files without touching worker HEAD or index."""
+def workspace_changes(store, state, run, baseline, *, prefix='', include_signals=True):
+    """Capture eligible workspace changes without saving a publication snapshot."""
+    task_id, run_id = run['task_id'], run['run_id']
     work = Path(state['path'])
-    if not state.get('prepared') or state['generation'] != run['generation']:
+    if (not state.get('prepared') or state['generation'] != run['generation'] or
+            work.is_symlink() or not work.is_dir() or
+            git(work, 'rev-parse', '--show-toplevel', strip=False).removesuffix('\n') != str(work.resolve())):
         raise TaskError('Workspace is not prepared for this run')
     if not git(work, 'merge-base', '--is-ancestor', run['definition_commit'], 'HEAD', predicate=True):
         raise TaskError('Workspace definition ancestry changed')
@@ -164,21 +168,55 @@ def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=Tr
         paths.discard(path)
     if any(not runtime.allowed(task_id, run_id, p, run) for p in paths):
         raise TaskError("Work history or pending files cross the run's data/artifact boundary")
-    baseline = published_source(store, run)
     changes = {}
     for path in paths:
         if not include_signals and path.startswith(runtime.data_prefix(run, task_id) + 'signals/'):
             continue
+        safe_path(path)
         target = work / path
         if target.is_symlink() or any(p.is_symlink() for p in target.parents if work in p.parents):
             raise TaskError('Run outputs cannot contain symlinks')
-        if target.exists() and not target.is_file():
+        is_file = target.is_file()
+        if target.exists() and not is_file:
             raise TaskError('Run outputs must be regular files')
-        entry = store.blob(target.read_bytes()) if target.is_file() else None
+        if not path.startswith(prefix):
+            continue
+        entry = store.blob(target.read_bytes()) if is_file else None
         if entry and target.stat().st_mode & 0o111:
             entry = ('100755', *entry[1:])
         if baseline.entries.get(path) != entry:
             changes[path] = entry
+    return changes
+
+
+@contextmanager
+def preview_store(store):
+    """Keep unpublished objects out of the working repository during planning."""
+    object_format = git(store.repo, 'rev-parse', '--show-object-format')
+    objects = (store.repo / git(store.repo, 'rev-parse', '--git-path', 'objects')).resolve()
+    with tempfile.TemporaryDirectory(prefix='task-inbox-preview-') as directory:
+        git(directory, 'init', '--bare', '--object-format=' + object_format)
+        info = Path(directory) / 'objects/info'
+        (info / 'source').symlink_to(objects, target_is_directory=True)
+        (info / 'alternates').write_text('info/source\n', encoding='utf-8')
+        yield Store(directory, store.remote, store.ref.removeprefix('refs/heads/'))
+
+
+def project_changes(store, snapshot, changes):
+    projected = Snapshot(store, snapshot.commit)
+    projected.entries = dict(snapshot.entries)
+    for name, entry in changes.items():
+        if entry is None:
+            projected.entries.pop(name, None)
+        else:
+            projected.entries[name] = entry if isinstance(entry, tuple) else store.blob(entry)
+    return projected
+
+
+def workspace_snapshot(store, task_id, run_id, state, run, *, include_signals=True):
+    """Capture explicitly published files without touching worker HEAD or index."""
+    baseline = published_source(store, run)
+    changes = workspace_changes(store, state, run, baseline, include_signals=include_signals)
     ref = 'refs/task-runtime-snapshots/' + store.local.name + '/' + identity(task_id) + '/' + identity(run_id)
     # The tree is relative to the accepted baseline. Keep earlier attempts
     # reachable too, so an unaccepted push can still replay after local GC.
@@ -255,6 +293,14 @@ def clear_snapshot_pin(store, run):
         git(store.repo, 'update-ref', '-d', ref, run['source_head'])
 
 
+def merge_outputs(store, snapshot, baseline, outputs):
+    merged = {}
+    for path, submitted in outputs.items():
+        expected, current = baseline.entries.get(path), snapshot.entries.get(path)
+        merged[path] = submitted if current == expected else merge_entry(store, path, expected, current, submitted)
+    return merged
+
+
 def merge_entry(store, path, base, current, submitted):
     """Ordinary three-way content reconciliation; never guess through a conflict."""
     from .store import GitFailure
@@ -272,8 +318,12 @@ def merge_entry(store, path, base, current, submitted):
             files.append(str(file))
         try:
             merged = git(store.repo, 'merge-file', '-p', *files, binary=True, strip=False)
-        except GitFailure:
-            raise TaskError('Concurrent output content conflict: ' + path) from None
+        except GitFailure as error:
+            status = error.diagnostic.get('exit_code')
+            # merge-file returns a conflict count capped at 127 for text.
+            if error.diagnostic.get('category') == 'conflict' or (status is not None and 1 <= status <= 127):
+                raise TaskError('Concurrent output content conflict: ' + path) from None
+            raise
     entry = store.blob(merged)
     return (current[0], *entry[1:])
 
