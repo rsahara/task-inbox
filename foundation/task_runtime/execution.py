@@ -171,8 +171,14 @@ def stopped_result(store, snapshot, task_id, run_id, *, require_merge=False):
         value, prepared = executor_result(store, run, workspace.parent / 'result.json')
         completion.finish(dict(run), value['outcome'], value.get('completion'))
         request = runtime.publication_request(task_id, run_id, **finish_arguments(value))
-        if prepared is None and (not workspace.is_dir() or workspace.is_symlink() or not (workspace / '.git').exists()):
-            raise TaskError('Original executor workspace is missing')
+        if prepared is None:
+            git_entry = workspace / '.git'
+            if not workspace.is_dir() or workspace.is_symlink() or not git_entry.exists():
+                raise TaskError('Original executor workspace is missing')
+            if git_entry.is_file():
+                key, _, git_dir = git_entry.read_text().rstrip('\r\n').partition(': ')
+                if key != 'gitdir' or not git_dir or not (workspace / git_dir).is_dir():
+                    raise TaskError('Original executor workspace registration is missing or invalid')
         if main_io.enabled(snapshot):
             check_recovery_outputs(store, snapshot, run, local, prepared, value['outcome'], require_merge=require_merge)
             runtime.finish_inputs(snapshot, run, request, prepared['local_confirmation'] if prepared else local)

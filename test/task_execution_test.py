@@ -78,6 +78,21 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
                 self.execute(caller)
         self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'pending')
 
+    def test_unregistered_stopped_workspace_does_not_block_checking_other_tasks(self):
+        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
+        self.add('other', interface=declaration())
+        self.send(task='other', mid='fresh')
+        git_entry = self.result_file(run['run_id']).parent / 'work' / '.git'
+        registration = git_entry.read_bytes()
+        try:
+            git_entry.write_text('gitdir: missing-directory\n')
+            decisions = execution.plan(self.sa, ['t', 'other'])['decisions']
+        finally:
+            git_entry.write_bytes(registration)
+        self.assertEqual([(row['task_id'], row['ready'], row['reason']) for row in decisions],
+                         [('t', False, 'invalid_executor_result'), ('other', True, 'inputs_ready')])
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'pending')
+
     def test_finished_authority_wins_when_local_evidence_disappears(self):
         run = self.stop_before_finish()
         rid = run['run_id']
