@@ -15,7 +15,7 @@ import threading
 EVENTS = itertools.count(1)
 OPERATIONS = frozenset(('rev-parse', 'ls-remote', 'fetch', 'push', 'update-ref',
     'cat-file', 'worktree', 'branch', 'diff', 'add', 'commit', 'status', 'merge-base',
-    'apply', 'read-tree', 'update-index', 'ls-tree', 'rev-list', 'config',
+    'apply', 'fast-import', 'diff-tree', 'ls-tree', 'rev-list', 'config',
     'check-ref-format', 'ls-files', 'show', 'hash-object', 'symbolic-ref', 'var'))
 
 # Auto maintenance must remain a child of the Git command that we own. Git

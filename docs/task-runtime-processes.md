@@ -14,12 +14,11 @@ When enabled, automatic maintenance remains a child of the owned Git command
 within the same timeout. Adapters and caller-owned Git commands must preserve
 the same contract.
 
-Authority and I/O candidates and saved worker snapshots use `git commit` with
-a private HEAD and a staging index loaded from the pinned parent. The staged
-index represents files without materializing a checkout. Candidate creation
-disables hooks, signing, and automatic maintenance for these Git invocations.
-The resulting commit is published through the existing ref update and receipt
-protocol.
+Authority and I/O candidates and saved worker snapshots use `git fast-import`
+to apply path changes to a pinned parent tree. Candidate creation uses a
+private ref and skips checkout, index staging, hooks, signing, and automatic
+maintenance. The runtime verifies the resulting tree changes before publishing
+the commit through the existing ref update and receipt protocol.
 
 An executor must reap orphaned descendants (for example Docker `--init`). This is
 separate from the runtime's ownership protocol. A zombie already reparented to a

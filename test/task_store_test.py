@@ -118,7 +118,7 @@ class StoreTest(RuntimeCase):
         self.assertEqual(set(Snapshot(self.sa, deleted).entries), {'file'})
         self.assertEqual(Snapshot(self.sa, first).read('dir/two'), b'two')
 
-    def test_commit_uses_private_head_and_index_without_checkout_or_hooks(self):
+    def test_commit_uses_private_ref_without_staging_checkout_or_hooks(self):
         head = self.git(self.a, 'rev-parse', 'HEAD')
         refs = self.git(self.a, 'for-each-ref', '--format=%(refname) %(objectname)')
         worktrees = self.git(self.a, 'worktree', 'list', '--porcelain')
@@ -145,15 +145,17 @@ class StoreTest(RuntimeCase):
         self.assertEqual(self.git(self.a, 'diff', '--name-only', head, oid), 'result.txt')
         self.assertEqual(list(self.sa.local.glob('commit-*')), [])
         argv = [call.args[0] for call in commands.call_args_list]
-        self.assertTrue(any('commit' in cmd for cmd in argv))
-        self.assertFalse(any(set(cmd) & {'mktree', 'commit-tree', 'checkout', 'worktree'} for cmd in argv))
+        self.assertTrue(any('fast-import' in cmd for cmd in argv))
+        self.assertFalse(any(set(cmd) & {'mktree', 'commit-tree', 'checkout', 'worktree',
+                                        'read-tree', 'update-index'} for cmd in argv))
 
     def test_commit_keeps_snapshot_parents_and_exact_staged_mode(self):
         base = self.sa.commit(None, {'dir/original': b'original'}, 'Root')
         previous = self.sa.commit(base, {'private': b'previous'}, 'Previous snapshot')
         blob = self.sa.blob(b'\x00\xff')[-1]
         missing_gitlink = '1' * len(base)
-        changes = {'dir': None, 'dir/日本語': ('100755', 'blob', blob),
+        path = 'dir/日本語 "結果" '
+        changes = {'dir': None, path: ('100755', 'blob', blob),
                    'submodule': ('160000', 'commit', missing_gitlink)}
         with patch.dict(os.environ, GIT_AUTHOR_DATE='@0 +0000', GIT_COMMITTER_DATE='@1 +0000'):
             candidate = self.sa.commit(base, changes, 'Retained snapshot', previous=previous)
@@ -161,11 +163,20 @@ class StoreTest(RuntimeCase):
         self.assertEqual(self.git(self.a, 'rev-list', '--parents', '-n', '1', candidate).split(),
                          [candidate, base, previous])
         snapshot = Snapshot(self.sa, candidate)
-        self.assertEqual(snapshot.read('dir/日本語'), b'\x00\xff')
-        self.assertEqual(snapshot.entries, {'dir/日本語': ('100755', 'blob', blob),
+        self.assertEqual(snapshot.read(path), b'\x00\xff')
+        self.assertEqual(snapshot.entries, {path: ('100755', 'blob', blob),
                                             'submodule': ('160000', 'commit', missing_gitlink)})
         with self.assertRaisesRegex(TaskError, 'wrong type'):
             self.sa.commit(base, {'invalid': ('100644', 'blob', base)}, 'Invalid')
+
+    def test_commit_preserves_binary_git_identities_and_encoding(self):
+        self.git(self.a, 'config', 'i18n.commitEncoding', 'ISO-8859-1')
+        with patch.dict(os.environb, {b'GIT_AUTHOR_NAME': b'C\xe9line', b'GIT_COMMITTER_NAME': b'Andr\xe9'}):
+            candidate = self.sa.commit(None, {}, 'Candidate')
+        raw = git(self.a, 'cat-file', 'commit', candidate, binary=True, strip=False)
+        self.assertIn(b'\nauthor C\xe9line <', raw)
+        self.assertIn(b'\ncommitter Andr\xe9 <', raw)
+        self.assertTrue(raw.endswith(b'\nencoding ISO-8859-1\n\nCandidate\n'))
 
     def test_push_rejects_history_replacement_and_invalid_remote_names(self):
         authority = self.sa.fetch()
@@ -215,6 +226,23 @@ class StoreTest(RuntimeCase):
     def send_output(self):
         return self.sa.transact('send-output', {'kind': 'save-report'},
             lambda snapshot: ({'reports/daily.txt': b'saved report'}, {'id': 'daily'}), accept_push=True)
+
+    def test_candidate_missing_output_is_not_published_and_can_be_retried(self):
+        before = self.sa.fetch()
+
+        def drop_output(repo, *args, **kwargs):
+            if 'fast-import' in args:
+                lines = kwargs['input'].splitlines(keepends=True)
+                kwargs['input'] = b''.join(line for line in lines if not line.endswith(b' "reports/daily.txt"\n'))
+            return git(repo, *args, **kwargs)
+
+        with patch('task_runtime.store.git', side_effect=drop_output), patch.object(self.sa, 'push') as push:
+            with self.assertRaisesRegex(TaskError, 'tree does not match'):
+                self.send_output()
+            push.assert_not_called()
+        self.assertEqual(self.sb.fetch(), before)
+        self.assertEqual(self.send_output()['id'], 'daily')
+        self.assertEqual(self.sb.snapshot().read('reports/daily.txt'), b'saved report')
 
     def test_later_invocation_retries_the_same_candidate_when_successful_push_is_missing(self):
         push = self.sa.push

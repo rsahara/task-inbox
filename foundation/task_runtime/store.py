@@ -88,12 +88,12 @@ def refs_overlap(left, right):
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
-def _index_changes(existing, changes):
+def _planned_changes(existing, changes):
     """Resolve explicit deletions before checking file/directory replacements."""
     paths = sorted(existing)
 
     def descendants(path):
-        prefix = path + b"/"
+        prefix = path + "/"
         for i in range(bisect_left(paths, prefix), len(paths)):
             name = paths[i]
             if not name.startswith(prefix):
@@ -108,17 +108,36 @@ def _index_changes(existing, changes):
                 deleted.add(path)
 
     for path, value in changes.items():
-        parent = path.rpartition(b"/")[0]
+        parent = path.rpartition("/")[0]
         while parent:
             if parent in changes:
                 if value is not None and changes[parent] is not None:
                     raise TaskError("File/directory collision")
             elif parent in existing and parent not in deleted:
                 raise TaskError("Parent path is not a directory")
-            parent = parent.rpartition(b"/")[0]
+            parent = parent.rpartition("/")[0]
         if value is not None and any(name not in deleted for name in descendants(path)):
             raise TaskError("Replacing a directory would discard undeleted files")
     return deleted, {path: value for path, value in changes.items() if value is not None}
+
+
+def _import_path(path):
+    # safe_path excludes control characters and backslashes. Quotes still
+    # need to be escaped inside the fast-import path record.
+    return b'"' + path.encode().replace(b'"', b'\\"') + b'"'
+
+
+def _tree_delta(repo, parent, candidate):
+    revisions = (parent, candidate) if parent else ("--root", candidate)
+    raw = git(repo, "diff-tree", "--raw", "-r", "-z", "--no-commit-id", "--no-renames",
+              "--no-ext-diff", "--no-abbrev", "--no-relative", "--ignore-submodules=none",
+              *revisions, binary=True, strip=False)
+    rows = iter(raw.split(b"\0")[:-1])
+    changes = {}
+    for header, path in zip(rows, rows, strict=True):
+        _, mode, _, oid, status = header.decode().split()
+        changes[path.decode()] = None if status == "D" else (mode, oid)
+    return changes
 
 
 def atomic_json(path, value):
@@ -345,81 +364,74 @@ class Store:
         return ("100644", "blob", git(self.repo, "hash-object", "-w", "--stdin", input=content))
 
     def commit(self, parent, changes, message, *, previous=None, base_entries=None):
-        """Commit staged changes using a private HEAD and an unmaterialized index."""
-        changes = {safe_path(path).encode(): value for path, value in changes.items()}
+        """Create a candidate from the parent tree and the intended path changes."""
+        changes = {safe_path(path): value for path, value in changes.items()}
         oid_pattern = r"[0-9a-f]{40}|[0-9a-f]{64}"
         if parent and not re.fullmatch(oid_pattern, parent):
             parent = git(self.repo, "rev-parse", "--verify", "--end-of-options", parent + "^{commit}")
         if previous is not None and (not parent or not re.fullmatch(oid_pattern, previous)):
             raise TaskError("Invalid previous snapshot commit")
 
+        existing = Snapshot(self, parent).entries if base_entries is None else base_entries
+        deleted, added = _planned_changes(existing, changes)
+        expected = dict.fromkeys(deleted)
+        # Delete the explicitly named subtree in one command even if it
+        # contains many leaves. The validation below still checks each leaf.
+        files = [b"D " + _import_path(path) + b"\n" for path, value in changes.items() if value is None]
+        objects = set()
+        modes = {"100644": "blob", "100755": "blob", "120000": "blob", "160000": "commit"}
+        for path, value in added.items():
+            if isinstance(value, bytes):
+                mode, kind, oid = self.blob(value)
+            else:
+                mode, kind, oid = value
+                if modes.get(mode) != kind or not re.fullmatch(oid_pattern, oid):
+                    raise TaskError("Invalid staged Git object")
+                objects.add((oid, kind))
+            files.append(f"M {mode} {oid} ".encode() + _import_path(path) + b"\n")
+            if (mode, kind, oid) == existing.get(path):
+                expected.pop(path, None)
+            else:
+                expected[path] = (mode, oid)
+        if objects:
+            checks = sorted(objects)
+            types = git(self.repo, "cat-file", "--batch-check=%(objecttype)",
+                        input="".join(oid + "\n" for oid, _ in checks)).splitlines()
+            for (oid, kind), actual in zip(checks, types, strict=True):
+                if actual != kind and not (kind == "commit" and actual == oid + " missing"):
+                    raise TaskError("Staged Git object is missing or has the wrong type")
+
+        author = git(self.repo, "var", "GIT_AUTHOR_IDENT", binary=True, strip=False)
+        committer = git(self.repo, "var", "GIT_COMMITTER_IDENT", binary=True, strip=False)
+        encoding = git(self.repo, "config", "--null", "--default", "UTF-8", "--get",
+                       "i18n.commitEncoding", binary=True, strip=False).removesuffix(b"\0")
+        if b"\n" in encoding:
+            raise TaskError("Invalid Git commit encoding")
+        message = (message + "\n").encode()
+        stream = [b"commit refs/worktree/task-inbox\nmark :1\n",
+                  b"author " + author, b"committer " + committer]
+        if encoding.lower().replace(b"-", b"") != b"utf8":
+            stream.append(b"encoding " + encoding + b"\n")
+        stream += [f"data {len(message)}\n".encode(), message, b"\n"]
+        if parent:
+            stream.append(f"from {parent}\n".encode())
+        if previous:
+            stream.append(f"merge {previous}\n".encode())
+        stream += files + [b"\nget-mark :1\ndone\n"]
+
         with tempfile.TemporaryDirectory(dir=self.local, prefix="commit-") as directory:
             private = Path(directory)
-            work = private / "work"
-            work.mkdir()
-            # Only this Git directory owns the index and HEAD. Objects and
-            # repository configuration come from the existing common directory.
+            # The candidate ref is private. Share the repository's object
+            # database without moving a caller's refs or staging its tree.
             (private / "HEAD").write_text("ref: refs/worktree/task-inbox\n")
             (private / "reftable").mkdir()
-            env = dict(os.environ, GIT_COMMON_DIR=str(self.common), GIT_INDEX_FILE=str(private / "index"))
-            options = (f"--git-dir={private}", f"--work-tree={work}", "-c", "core.bare=false",
-                       "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-                       "-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false",
-                       "-c", "index.sparse=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0")
-
-            def local(*args, **kwargs):
-                return git(self.repo, *options, *args, env=env, **kwargs)
-
-            if parent:
-                local("update-ref", "--no-deref", "HEAD", parent)
-            else:
-                local("symbolic-ref", "HEAD", "refs/worktree/task-inbox")
-            local("read-tree", parent or "--empty")
-            if base_entries is not None:
-                existing = {name.encode() for name in base_entries}
-            else:
-                existing = set(local("ls-files", "-z", binary=True).split(b"\0")) - {b""}
-            deleted, added = _index_changes(existing, changes)
-            zeros = b"0" * len(parent or "")
-            rows = [b"0 " + zeros + b"\t" + name + b"\0" for name in sorted(deleted)]
-            objects = set()
-            modes = {"100644": "blob", "100755": "blob", "120000": "blob", "160000": "commit"}
-            for name, value in added.items():
-                if isinstance(value, bytes):
-                    mode, kind, oid = self.blob(value)
-                else:
-                    mode, kind, oid = value
-                    if modes.get(mode) != kind or not re.fullmatch(oid_pattern, oid):
-                        raise TaskError("Invalid staged Git object")
-                    objects.add((oid, kind))
-                rows.append(f"{mode} {oid}\t".encode() + name + b"\0")
-            if objects:
-                checks = sorted(objects)
-                types = git(self.repo, "cat-file", "--batch-check=%(objecttype)",
-                            input="".join(oid + "\n" for oid, _ in checks)).splitlines()
-                for (oid, kind), actual in zip(checks, types, strict=True):
-                    if actual != kind and not (kind == "commit" and actual == oid + " missing"):
-                        raise TaskError("Staged Git object is missing or has the wrong type")
-            if rows:
-                local("update-index", "-z", "--index-info", input=b"".join(rows))
-            paths = sorted((existing - deleted) | added.keys())
-            if paths:
-                # The private worktree is empty. Commit should use the staged
-                # entries without probing their paths on disk.
-                local("update-index", "--skip-worktree", "-z", "--stdin", input=b"\0".join(paths) + b"\0")
-            if previous:
-                # Keep both parents even when the previous candidate descends
-                # from the accepted baseline.
-                (private / "MERGE_HEAD").write_text(previous + "\n")
-                (private / "MERGE_MODE").write_text("no-ff")
-            for role in ("AUTHOR", "COMMITTER"):
-                key = f"GIT_{role}"
-                name, _, identity_tail = git(self.repo, "var", key + "_IDENT").rpartition(" <")
-                email, _, date = identity_tail.partition("> ")
-                env.update({key + "_NAME": name, key + "_EMAIL": email, key + "_DATE": "@" + date})
-            local("commit", "--quiet", "--allow-empty", "--allow-empty-message", "--no-status",
-                  "--no-gpg-sign", "--no-verbose", "--cleanup=verbatim", "-F", "-", input=message + "\n")
-            return local("rev-parse", "--verify", "HEAD")
+            candidate = git(self.repo, f"--git-dir={private}", "-c", "core.hooksPath=/dev/null",
+                            "-c", "maintenance.auto=false", "-c", "gc.auto=0", "fast-import",
+                            "--quiet", "--done", "--date-format=raw-permissive", input=b"".join(stream),
+                            env=dict(os.environ, GIT_COMMON_DIR=str(self.common)))
+        if not re.fullmatch(oid_pattern, candidate) or _tree_delta(self.repo, parent, candidate) != expected:
+            raise TaskError("Candidate Git tree does not match the requested changes")
+        return candidate
 
     def contains(self, head, commit):
         if not head:
