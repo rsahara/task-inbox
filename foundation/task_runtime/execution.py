@@ -518,7 +518,7 @@ def execute(store, execution_id, task_ids, runner, executor, *, condition_adapte
                         steps[-1]['outcome'] = observed['status']
                         reason, attention = 'finish_superseded', True
             remaining = plan(store, task_ids, condition_adapter=checker, used=used, snapshot=snapshot, runner=runner)
-        except (GitFailure, TaskError):
+        except (GitFailure, TaskError, OSError):
             if not steps or steps[-1]['outcome'] == 'unknown':
                 raise
             remaining = dict(protocol=PROTOCOL, commit=None, decisions=[], pending=True)

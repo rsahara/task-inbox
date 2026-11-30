@@ -400,8 +400,13 @@ class Store:
         fingerprint = digest(request)
         def confirmed_result(state, receipt, commit, observed, *, receipt_observed=True):
             state.update(done=True, receipt=receipt)
-            atomic_json(journal, state)
-            git(self.repo, "update-ref", "-d", retention_ref)
+            try:
+                atomic_json(journal, state)
+                git(self.repo, "update-ref", "-d", retention_ref)
+            except (GitFailure, OSError):
+                if not accept_push:
+                    raise
+                # A later call can reconcile the receipt and clear any pin.
             self.issued_ids.pop(operation_id, None)
             self.issued_receipts.pop(receipt_path, None)
             self.issued_receipts.pop(reservation_path, None)

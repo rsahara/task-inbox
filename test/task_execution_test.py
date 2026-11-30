@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import task_runtime_test as fixtures
 import task_lease_test as shared
+from task_runtime import store as storage
 from task_runtime import execution, git_support, interfaces, leases, lifecycle, main_io, maintenance, runtime, signals, task_io
 from task_runtime.store import CONTROL, GitFailure, Snapshot, TaskError, atomic_json, digest
 
@@ -134,6 +135,44 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         self.assertEqual(result['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
         status = task_io.status(self.sb, 't', 'one')
         self.assertEqual(status['receipt']['result'], {'status': 'failed'})
+
+    def test_successful_finish_survives_a_local_journal_error_after_push(self):
+        run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}})
+        run_id = run['run_id']
+        operation_id = 'finish-' + run_id
+        result = execution.worker_result(self.result_file(run_id), run)
+        write = storage.atomic_json
+        attempted = False
+
+        def fail_confirmation(path, value):
+            nonlocal attempted
+            if path.name == operation_id + '.json' and value.get('done'):
+                attempted = True
+                raise OSError('journal confirmation unavailable')
+            return write(path, value)
+
+        with patch.object(storage, 'atomic_json', side_effect=fail_confirmation), patch.object(
+                maintenance, 'maintain', return_value=[]):
+            saved = runtime.publish(self.sa, operation_id, 't', run_id, **execution.finish_arguments(result))
+        self.assertTrue(attempted)
+        self.assertTrue(saved['committed'])
+        self.assertEqual(saved['status'], 'succeeded')
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
+
+    def test_successful_recovery_survives_an_io_error_in_the_next_plan(self):
+        run = self.stop_before_finish()
+        publish = runtime.publish
+
+        def finish_before_plan_fails(*args, **options):
+            saved = publish(*args, **options)
+            planner.side_effect = OSError('next plan unavailable')
+            return saved
+
+        with patch.object(execution, 'plan', wraps=execution.plan) as planner, patch.object(
+                runtime, 'publish', side_effect=finish_before_plan_fails):
+            result = self.execute('retry')
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
+        self.assertTrue(result['next']['pending'])
 
     def test_recovery_selection_keeps_the_run_when_another_caller_finishes_first(self):
         run = self.stop_before_finish()
