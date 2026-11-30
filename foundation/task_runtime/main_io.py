@@ -320,8 +320,12 @@ def merge_entry(store, path, base, current, submitted):
             files.append(str(file))
         try:
             merged = git(store.repo, 'merge-file', '-p', *files, binary=True, strip=False)
-        except GitFailure:
-            raise TaskError('Concurrent output content conflict: ' + path) from None
+        except GitFailure as error:
+            status = error.diagnostic.get('exit_code')
+            # merge-file returns a conflict count capped at 127 for text.
+            if error.diagnostic.get('category') == 'conflict' or (status is not None and 1 <= status <= 127):
+                raise TaskError('Concurrent output content conflict: ' + path) from None
+            raise
     entry = store.blob(merged)
     return (current[0], *entry[1:])
 

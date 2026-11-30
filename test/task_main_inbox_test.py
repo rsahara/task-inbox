@@ -37,6 +37,25 @@ class MainInboxTest(RuntimeCase):
     def finish(self, rid, **kwargs):
         return runtime.publish(self.sa, 'finish-' + rid, 'source', rid, outcome='succeeded', **kwargs)
 
+    def test_output_merge_distinguishes_content_conflicts_from_git_failures(self):
+        entries = [self.sa.blob(value) for value in (b'base\n', b'current\n', b'submitted\n')]
+        path = 'tasks/source/data/report.txt'
+        unavailable = GitFailure('Git merge-file timed out', dict(definite_rejection=False, exit_code=None))
+
+        def fail_merge(repo, *args, **options):
+            if args[0] == 'merge-file':
+                raise unavailable
+            return git(repo, *args, **options)
+
+        with patch.object(main_io, 'git', side_effect=fail_merge), self.assertRaises(GitFailure) as failure:
+            main_io.merge_entry(self.sa, path, *entries)
+        self.assertIs(failure.exception, unavailable)
+        with self.assertRaisesRegex(TaskError, 'Concurrent output content conflict'):
+            main_io.merge_entry(self.sa, path, *entries)
+        binary = [self.sa.blob(value) for value in (b'\0base', b'\0current', b'\0submitted')]
+        with self.assertRaisesRegex(TaskError, 'Concurrent output content conflict'):
+            main_io.merge_entry(self.sa, path, *binary)
+
     def test_unaccepted_publication_remains_replayable_after_another_preparation_and_gc(self):
         work = self.run_source('one', [])
         path = 'tasks/source/data/report.txt'
