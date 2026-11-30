@@ -105,7 +105,7 @@ def failure_category(stderr):
         ('policy_denied', (b'not allowed', b'prohibited', b'blocked by policy')),
         ('non_fast_forward', (b'non-fast-forward', b'fetch first', b'stale info', b'incorrect old value provided')),
         ('ref_missing', (b"couldn't find remote ref", b'remote ref does not exist')),
-        ('conflict', (b'conflict', b'patch failed', b'does not apply')),
+        ('conflict', (b'conflict', b'patch failed', b'does not apply', b'cannot merge binary files')),
     ):
         if any(pattern in value for pattern in patterns):
             return category

@@ -90,7 +90,9 @@ task-inbox --operation-id subscribe-b signal subscribe --task task-a \
   `signal sync` or the next source finish. Re-subscribing never moves the baseline.
 - `run`: one notification per successful source run that explicitly confirms
   this output, even if its revision is unchanged. Only `initial=next` is allowed.
-  A run that did not confirm this optional output creates no notification.
+  The notification carries the value confirmed by that run. A newer revision
+  saved by another run stays current on main. A run that did not confirm this
+  optional output creates no notification.
 
 For an exact `change` subscription, `--pending latest` keeps only the highest
 delivered revision eligible for a new run. The default for a new subscription

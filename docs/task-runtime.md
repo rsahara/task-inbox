@@ -336,12 +336,12 @@ candidate's base without its receipt or candidate in history, its old conditiona
 push can no longer succeed: the same request is revalidated against current main.
 Prepared publication output remains fixed. A successful conditional push
 completes output and inbox publication immediately. Publish and finish return
-`authority_commit`, the commit sent for the operation. A replay of a saved receipt
-returns the commit that introduced it.
+`authority_commit`, the original commit containing the accepted receipt.
 Task registration, changes to admission policy, execution grants, separate input acknowledgements, and deletion of recovery
 evidence require an authoritative record before a caller can act on them.
-A caller can retry a stopped generic `execute` invocation on the owning checkout
-with the original execution ID. For a one-time inbox send, the
+The executor's normal pending-work check can retry its original finish if the
+same run still holds its slot. A new execution on the owning checkout can finish
+the same stopped worker from its saved result. For a one-time inbox send, the
 sender can submit the original message and operation ID again. A consumer can
 only process inputs visible to its checkout. Retrying an operation checks the
 authority branch. If its receipt is missing,
@@ -350,6 +350,12 @@ The branch must not be force-rewritten, and
 operation receipts must not be pruned by normal
 clients. This is a cooperative-writer protocol, not an authorization boundary
 against a writer able to arbitrarily rewrite repository history.
+
+The local preparation stores the full publication request and its fingerprint
+alongside the frozen output. The generic executor can replay that same finish
+after the worker result file has been edited or removed. For a direct
+`run finish`, input results can be corrected until the first Git push candidate
+exists. The frozen output, outcome, and other finish arguments stay bound.
 
 ## Heartbeats, cancellation and recovery
 

@@ -91,7 +91,29 @@ receipts, signal data and, under schema 11, inbox messages. Legacy inboxes are
 separately read append-only streams; a notice ahead of the authority snapshot
 requires a retry. `--check` does not run signal
 sync, write shared refs, admit a run or start a worker. A condition adapter is trusted
-to be read-only.
+to be read-only. If all slots are occupied, a stopped executor with missing
+or invalid terminal evidence makes the task ineligible with reason
+`invalid_executor_result`. On a task configured for several runners, a new
+runner on the owning checkout can finish a valid stopped run even if a slot is
+free. If the stopped run lacks valid evidence or its output conflicts with
+published data, the new runner can use the free slot. Use `--check --runner <id>`
+to see readiness for that runner.
+Other selected tasks are still evaluated. Executing that task reports a command error (exit
+status 1) and keeps its inputs and slot. Once the original evidence is restored,
+the same execution ID can retry the selection. Required output signal confirmations
+and their contents are checked against the run's pinned task definition and the
+submitted signal values before the runtime prepares a successful finish. Changed
+signal outputs must have been confirmed with `signal put`. Restoring
+the confirmed file lets the stopped run finish without launching a new worker. Bundled input IDs and results must also be valid before
+the runtime saves the finish preparation. The executor finishes the inputs that are still
+pending. If a concurrent worker already accepted the same message, its recorded outcome
+stays authoritative; the executor saves its remaining receipts and outputs together. A
+different message fingerprint is an error. Once prepared, the executor replays the saved
+request and output, even if the worker result file is changed or removed. Direct
+`run finish` callers can correct input receipts before their first push candidate
+while keeping the frozen output and all other finish arguments.
+A surviving exit marker with
+missing workspace state also leaves the selection open for repair.
 
 Normal execution synchronizes signals, selects the first eligible task, persists
 the caller intent with the existing operation-receipt protocol, admits a run,
@@ -109,7 +131,18 @@ The caller can use the returned `next` plan and `pending_tasks` to choose a late
 trigger or schedule. Each task has its own run, workspace, heartbeat, execution
 claim and completion. Delivery never starts downstream work.
 
-The entrypoint rechecks pending inputs after releasing the last slot. Requests
+A new selection synchronizes notifications involving the selected task. A saved
+selection resumes its original work even if a later notice cannot be delivered. On the
+owning checkout it handles a stopped executor before synchronizing new input.
+The original finish still validates and saves its own outgoing notifications.
+The entrypoint scans pending work after a successful finish. When this scan
+delivers a notification, its next plan includes the newly saved message. It accepts the push
+response and sends a missing finish on the next invocation that finds the original
+run still occupying its slot. This scan can return `finish_pending` for that next
+invocation. The latest main snapshot obtained for scheduling, including a
+notification update, supplies the outcome if another operation closed the same run. If later planning cannot complete,
+the completed step keeps its outcome and `next.pending` is true. Retry planning before treating an
+empty list of pending tasks as idle in this case. Requests
 arriving after that read stay durable for the next caller invocation. A scheduler
 must independently inspect pending work: a lost startup hint cannot lose or
 acknowledge the saved request. Git push and `GITHUB_TOKEN` event suppression are
@@ -184,15 +217,21 @@ adapter or policy requires reconciling that invocation before using a new one.
 Selection saves a random run ID and the input plan at its allocation commit.
 Admission and finish use `start-<run_id>` and `finish-<run_id>`. Retries
 reconcile the original start receipt before using the run and search only
-its lifetime, even with a caller-supplied execution ID. Finish outstanding
-invocations with their current writer, then switch all writers together.
+its lifetime, even with a caller-supplied execution ID.
 
 A previously finished step is read back, its signal delivery and normal cleanup
 are reconciled, and it is never relaunched. A surviving local
 `exited` execution marker and bound result can finish a save interrupted after
-worker exit. Retry with the original execution ID on its owning checkout. A new
-ID starts a separate selection under the task's normal capacity rules. A
-running/ambiguous launch, a nonzero exit or loss of local execution
+worker exit. On the owning checkout, a fresh invocation also recognizes that
+stopped executor in the occupied slot and completes its original result. A
+read-only check reports it as `finish_pending`. When the caller's runner already
+owns a slot, recovery selects that run. The invocation keeps its recovery choice
+if another caller finishes it first, and returns the recorded outcome. If a
+stopped run first becomes recoverable during the admission check, the invocation
+saves that choice before finishing it. A bound nonzero exit or interruption
+is reported as `executor_failed_or_interrupted` on this checkout when it blocks
+admission, including for a fresh execution ID. A finish candidate still goes through normal publication
+validation and ownership checks before it is saved. A running/ambiguous launch or loss of local execution
 evidence preserves ownership and returns `needs_attention`; a second clone must
 not infer that the old executor stopped. Use existing `run observe`, reports,
 confirmed-stop recovery and business receipt reconciliation. A failure saving
