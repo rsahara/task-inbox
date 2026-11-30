@@ -826,7 +826,7 @@ def _publish(store, operation_id, task_id, run_id, *, outcome=None, summary="", 
                 runtime["data_revision"] += 1
             from . import signals
             if authority_inbox:
-                notifications, count = signals.finish_changes(store, snapshot, run, outcome, changes,
+                notifications, count = signals.finish_changes(store, snapshot, source, run, outcome, changes,
                     preparation.get('local_confirmation', {}))
                 changes.update(notifications)
                 run['notifications_saved'] = count

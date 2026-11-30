@@ -138,6 +138,7 @@ def check_recovery_outputs(store, snapshot, run, local, prepared, outcome, *, re
     if prepared and not require_merge:
         return
     baseline = main_io.published_source(store, run, snapshot=snapshot)
+    source = None
     if prepared:
         if prepared['previous_source'] != run['source_head']:
             raise TaskError('Another publication changed the stopped run')
@@ -152,7 +153,8 @@ def check_recovery_outputs(store, snapshot, run, local, prepared, outcome, *, re
             signals.check_output_evidence(store, run, local, source=source, touched=changes)
     if require_merge:
         merged = main_io.merge_outputs(store, snapshot, baseline, changes)
-        signals.finish_changes(store, snapshot, run, outcome, merged, prepared['local_confirmation'] if prepared else local)
+        signals.finish_changes(store, snapshot, source, run, outcome, merged,
+                               prepared['local_confirmation'] if prepared else local)
 
 
 def stopped_result(store, snapshot, task_id, run_id, *, require_merge=False):

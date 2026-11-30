@@ -799,6 +799,51 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
         self.assertEqual(set(signals.catalog(self.sb.snapshot(), 't')), {'data-a', 'data-b'})
         self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
 
+    def test_recovered_run_notification_uses_the_signal_value_it_confirmed(self):
+        from task_main_inbox_test import interface, signal
+
+        self.add('t', max_runners=2, interface=dict(interface(), readiness='manual'))
+        self.add('watcher')
+        signals.enable(self.sa, 'signals')
+        main_io.migrate(self.sa, 'main-inbox', drained=True)
+        self.start('seed')
+        self.prepare('seed')
+        original_value = dict(signal(), task_id='t')
+        signals.put(self.sa, 't', 'seed', original_value)
+        runtime.publish(self.sa, 'finish-seed', 't', 'seed', outcome='succeeded')
+        signals.subscribe(self.sa, 'watch-run', 't', 'watcher', signal_id='data-a', on='run')
+        self.send()
+        self.script("""import json, sys
+from pathlib import Path
+context = json.loads(Path(sys.argv[1]).read_text())
+result = {key: context['run'][key] for key in ('task_id', 'run_id', 'generation')}
+result.update(protocol=context['protocol'], outcome='succeeded', summary='done',
+              input_results={'one': {'status': 'succeeded'}})
+Path(context['result_path']).write_text(json.dumps(result))
+""")
+        with patch.object(runtime, 'publish', side_effect=TaskError('before finish')), self.assertRaisesRegex(
+                TaskError, 'before finish'):
+            self.execute('original', force=True)
+        run, = [run for run in runtime.list_runs(self.sa.snapshot(), 't') if run['status'] == 'running']
+        run_id = run['run_id']
+        signals.put(self.sa, 't', run_id, original_value)
+        signals.put(self.sa, 't', run_id, dict(signal('data-b'), task_id='t'))
+        self.start('other', store=self.sb)
+        self.prepare('other', store=self.sb)
+        signals.put(self.sb, 't', 'other', dict(signal(value=2), task_id='t'))
+        runtime.publish(self.sb, 'finish-other', 't', 'other', outcome='succeeded')
+
+        with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
+            result = execution.execute(self.sa, 'retry', ['t'], 'new-runner', str(self.worker), force=True)
+        self.assertEqual(result['steps'], [dict(task_id='t', run_id=run_id, outcome='succeeded')])
+        snapshot = self.sb.snapshot()
+        current = signals.catalog(snapshot, 't')['data-a']['value']
+        notices = task_io.pending(self.sb, 'watcher')['messages']
+        self.assertEqual({m['payload']['run_id']: m['payload']['signal'] for m in notices},
+                         {'other': current, run_id: original_value})
+        self.assertEqual(current['revision'], 2)
+        self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
+
     def test_full_slots_recover_the_stopped_run_owned_by_the_runner(self):
         first = self.stop_before_finish(multi=True)
         self.script("""import json, sys

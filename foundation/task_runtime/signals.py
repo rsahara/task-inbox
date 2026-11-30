@@ -441,7 +441,7 @@ def is_superseded(message, cutoffs):
     return False
 
 
-def delivery_changes(snapshot, *, task_id=None, participant=None, run=None, confirmed=()):
+def delivery_changes(snapshot, *, task_id=None, participant=None, run=None, confirmed=None):
     """Append all selected inbox messages inside the producer's main transaction."""
     from . import main_io
     config = snapshot.json(SUBSCRIPTIONS, {'subscriptions': []})
@@ -454,15 +454,16 @@ def delivery_changes(snapshot, *, task_id=None, participant=None, run=None, conf
         if participant is not None and participant not in (owner, consumer):
             continue
         trigger = route.get('on', 'change')
-        if trigger == 'run' and run is None:
-            continue  # Run events are never inferred from the latest state.
-        if owner not in catalogs:
-            catalogs[owner] = catalog(snapshot, owner)
-        for record in catalogs[owner].values():
-            value = record['value']
-            if route.get('signal_id') is not None and route['signal_id'] != value['id']:
+        if trigger == 'run':
+            if run is None or not confirmed:
                 continue
-            if trigger == 'run' and value['id'] not in confirmed:
+            values = confirmed.values()
+        else:
+            if owner not in catalogs:
+                catalogs[owner] = catalog(snapshot, owner)
+            values = (record['value'] for record in catalogs[owner].values())
+        for value in values:
+            if route.get('signal_id') is not None and route['signal_id'] != value['id']:
                 continue
             if trigger == 'change' and value['revision'] <= route.get('after_revision', 0):
                 continue
@@ -470,6 +471,16 @@ def delivery_changes(snapshot, *, task_id=None, participant=None, run=None, conf
             added = main_io.append(snapshot, consumer, message, changes)
             changes.update(added); count += bool(added)
     return changes, count
+
+
+def confirmed_values(values, fingerprints):
+    confirmed = {}
+    for sid, fingerprint in fingerprints.items():
+        value = values.get(sid, {}).get('value')
+        if value is None or digest(value) != fingerprint:
+            raise TaskError('Confirmed signal changed after submission')
+        confirmed[sid] = value
+    return confirmed
 
 
 def check_output_evidence(store, run, local, *, source, touched):
@@ -480,13 +491,9 @@ def check_output_evidence(store, run, local, *, source, touched):
     definition = Snapshot(store, run['definition_commit'])
     task = runtime.load_task(definition, task_id)[0]
     interfaces.require_outputs(task, local)
-    confirmed = local.get('confirmed_signals', {})
+    confirmed = confirmed_values(catalog(source, task_id), local.get('confirmed_signals', {}))
     prefix = runtime.data_prefix(run, task_id) + 'signals/'
-    values = catalog(source, task_id)
-    for sid, fingerprint in confirmed.items():
-        value = values.get(sid, {}).get('value')
-        if value is None or digest(value) != fingerprint:
-            raise TaskError('Confirmed signal changed after submission')
+    for value in confirmed.values():
         interfaces.output(task, value)
     for name in touched:
         if name.startswith(prefix):
@@ -497,7 +504,7 @@ def check_output_evidence(store, run, local, *, source, touched):
                 raise TaskError('Publish signals through signal put to confirm this run')
 
 
-def finish_changes(store, snapshot, run, outcome, changes, local):
+def finish_changes(store, snapshot, source, run, outcome, changes, local):
     """Atomically deliver the confirmed signals of a successful finish."""
     from . import main_io
     if outcome != 'succeeded':
@@ -506,7 +513,9 @@ def finish_changes(store, snapshot, run, outcome, changes, local):
             if name.startswith(prefix):
                 del changes[name]
         return {}, 0
-    confirmed = local.get('confirmed_signals', {})
+    task_id = run['task_id']
+    fingerprints = local.get('confirmed_signals', {})
+    confirmed = confirmed_values(catalog(source, task_id), fingerprints) if fingerprints else {}
     projected = main_io.project_changes(store, snapshot, changes)
     publication(snapshot, run, projected, changes)
-    return delivery_changes(projected, task_id=run['task_id'], run=run, confirmed=confirmed)
+    return delivery_changes(projected, task_id=task_id, run=run, confirmed=confirmed)
