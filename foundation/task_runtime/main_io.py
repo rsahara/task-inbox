@@ -196,10 +196,12 @@ def preview_store(store):
     objects = (store.repo / git(store.repo, 'rev-parse', '--git-path', 'objects')).resolve()
     with tempfile.TemporaryDirectory(prefix='task-inbox-preview-') as directory:
         git(directory, 'init', '--bare', '--object-format=' + object_format)
+        git(directory, 'config', 'user.name', 'Task Inbox preview')
+        git(directory, 'config', 'user.email', 'preview@task-inbox.invalid')
         info = Path(directory) / 'objects/info'
         (info / 'source').symlink_to(objects, target_is_directory=True)
         (info / 'alternates').write_text('info/source\n', encoding='utf-8')
-        yield Store(directory, store.remote, store.ref.removeprefix('refs/heads/'))
+        yield Store(directory, store.remote, store.ref.removeprefix('refs/heads/'), transport_adapter=False)
 
 
 def project_changes(store, snapshot, changes):

@@ -189,5 +189,7 @@ class External:
 def create(repo, remote, authority_ref, program=None):
     if program is None:
         program = os.environ.get("TASKCTL_TRANSPORT_ADAPTER")
-    return (DirectGit(repo, remote, authority_ref) if program is None else
-            External(repo, remote, authority_ref, program))
+    # Direct-Git callers can explicitly opt out of the inherited adapter.
+    if program is None or program is False:
+        return DirectGit(repo, remote, authority_ref)
+    return External(repo, remote, authority_ref, program)

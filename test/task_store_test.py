@@ -178,6 +178,13 @@ class StoreTest(RuntimeCase):
         self.assertIn(b'\ncommitter Andr\xe9 <', raw)
         self.assertTrue(raw.endswith(b'\nencoding ISO-8859-1\n\nCandidate\n'))
 
+    def test_commit_preserves_git_utf8_fallback_for_legacy_identity_bytes(self):
+        with patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1'), \
+                patch.dict(os.environb, {b'GIT_AUTHOR_NAME': b'C\xe9line ' + '日'.encode(),
+                                         b'GIT_COMMITTER_NAME': b'Andr\xe9'}):
+            candidate = self.sa.commit(None, {}, 'Candidate')
+        self.assertEqual(self.git(self.a, 'show', '-s', '--format=%an/%cn', candidate), 'Céline 日/André')
+
     def test_push_rejects_history_replacement_and_invalid_remote_names(self):
         authority = self.sa.fetch()
         unrelated = self.sa.commit(None, {'other': b'value'}, 'unrelated history')

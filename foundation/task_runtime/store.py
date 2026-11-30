@@ -18,6 +18,7 @@ from . import git_support
 git = git_support.git
 GitFailure = git_support.GitFailure
 CONTROL = ".task-system"
+_LEGACY_IDENTITY_BYTES = {0xDC00 + byte: byte for byte in range(0x80, 0x100)}
 _heartbeat_read_retry = ContextVar("heartbeat_read_retry", default=False)
 
 
@@ -122,8 +123,8 @@ def _planned_changes(existing, changes):
 
 
 def _import_path(path):
-    # safe_path excludes control characters and backslashes. Quotes still
-    # need to be escaped inside the fast-import path record.
+    # safe_path excludes newlines and backslashes. Escape quotes inside
+    # the fast-import path record.
     return b'"' + path.encode().replace(b'"', b'\\"') + b'"'
 
 
@@ -401,16 +402,20 @@ class Store:
                 if actual != kind and not (kind == "commit" and actual == oid + " missing"):
                     raise TaskError("Staged Git object is missing or has the wrong type")
 
-        author = git(self.repo, "var", "GIT_AUTHOR_IDENT", binary=True, strip=False)
-        committer = git(self.repo, "var", "GIT_COMMITTER_IDENT", binary=True, strip=False)
         encoding = git(self.repo, "config", "--null", "--default", "UTF-8", "--get",
                        "i18n.commitEncoding", binary=True, strip=False).removesuffix(b"\0")
         if b"\n" in encoding:
             raise TaskError("Invalid Git commit encoding")
+        utf8 = encoding.lower() in (b"utf-8", b"utf8")
         message = (message + "\n").encode()
-        stream = [b"commit refs/worktree/task-inbox\nmark :1\n",
-                  b"author " + author, b"committer " + committer]
-        if encoding.lower().replace(b"-", b"") != b"utf8":
+        stream = [b"commit refs/worktree/task-inbox\nmark :1\n"]
+        for role in ("author", "committer"):
+            value = git(self.repo, "var", f"GIT_{role.upper()}_IDENT", binary=True, strip=False)
+            if utf8:
+                # Match Git's UTF-8 commit writer for legacy identity bytes.
+                value = value.decode("utf-8", "surrogateescape").translate(_LEGACY_IDENTITY_BYTES).encode()
+            stream.append(role.encode() + b" " + value)
+        if not utf8:
             stream.append(b"encoding " + encoding + b"\n")
         stream += [f"data {len(message)}\n".encode(), message, b"\n"]
         if parent:

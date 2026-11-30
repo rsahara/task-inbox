@@ -155,7 +155,8 @@ def check_recovery_outputs(store, snapshot, run, local, prepared, outcome, *, re
                 signals.check_output_evidence(preview, run, local, source=source, touched=changes)
         if require_merge:
             merged = main_io.merge_outputs(preview, snapshot, baseline, changes)
-            preview.tree(snapshot.commit, merged)
+            preview.commit(snapshot.commit, merged, 'Preview recovered task outputs',
+                           base_entries=snapshot.entries)
             signals.finish_changes(preview, snapshot, source, run, outcome, merged, local)
 
 
