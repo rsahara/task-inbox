@@ -779,10 +779,29 @@ result.update(protocol=c['protocol'], outcome='succeeded', summary='done')
 
     def test_new_runner_recovers_a_stopped_executor_even_with_a_free_slot(self):
         run = self.stop_before_finish(input_results={'one': {'status': 'succeeded'}}, multi=True)
+        report = self.result_file(run['run_id']).parent / 'work' / run['data_path'] / 'report.txt'
+        blob = self.git(self.a, 'hash-object', str(report))
+        self.assertEqual(git_support.git(self.a, 'cat-file', '--batch-check', input=blob + '\n'), blob + ' missing')
+        decision = execution.plan(self.sa, ['t'], force=True, runner='new-runner')['decisions'][0]
+        self.assertEqual(decision['reason'], 'finish_pending')
+        self.assertEqual(git_support.git(self.a, 'cat-file', '--batch-check', input=blob + '\n'), blob + ' missing')
         with patch.object(lifecycle, 'execute', side_effect=AssertionError('duplicate launch')):
             result = execution.execute(self.sa, 'retry', ['t'], 'new-runner', str(self.worker), force=True)
         self.assertEqual(result['steps'], [dict(task_id='t', run_id=run['run_id'], outcome='succeeded')])
         self.assertEqual(task_io.status(self.sb, 't', 'one')['status'], 'succeeded')
+
+    def test_unpublishable_artifact_path_leaves_a_free_slot_for_a_different_runner(self):
+        run = self.stop_before_finish(multi=True)
+        work = self.result_file(run['run_id']).parent / 'work'
+        (work / run['data_path'] / 'report\tpart.txt').write_text('unpublishable path')
+        owner = execution.plan(self.sa, ['t'], force=True, runner='worker')['decisions'][0]
+        available = execution.plan(self.sa, ['t'], force=True, runner='new-runner')['decisions'][0]
+        self.assertEqual(owner['reason'], 'invalid_executor_result')
+        self.assertEqual(available['reason'], 'explicit_request')
+        result = execution.execute(self.sa, 'new', ['t'], 'new-runner', str(self.worker), force=True)
+        self.assertEqual(result['steps'][0]['outcome'], 'succeeded')
+        self.assertNotEqual(result['steps'][0]['run_id'], run['run_id'])
+        self.assertEqual(runtime.load_run(self.sb.snapshot(), 't', run['run_id'])[2]['status'], 'running')
 
     def test_recovery_preserves_a_signal_added_by_another_run(self):
         from task_main_inbox_test import signal

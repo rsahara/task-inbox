@@ -138,23 +138,25 @@ def check_recovery_outputs(store, snapshot, run, local, prepared, outcome, *, re
     if prepared and not require_merge:
         return
     baseline = main_io.published_source(store, run, snapshot=snapshot)
-    source = None
-    if prepared:
-        if prepared['previous_source'] != run['source_head']:
-            raise TaskError('Another publication changed the stopped run')
-        source = Snapshot(store, prepared['source_head'])
-        changes = {path: source.entries.get(path) for path in prepared['touched']}
-    else:
-        prefix = '' if require_merge else runtime.data_prefix(run, run['task_id']) + 'signals/'
-        changes = main_io.workspace_changes(store, local, run, baseline, prefix=prefix,
-                                            include_signals=outcome == 'succeeded')
-        if outcome == 'succeeded':
-            source = main_io.project_changes(store, baseline, changes)
-            signals.check_output_evidence(store, run, local, source=source, touched=changes)
-    if require_merge:
-        merged = main_io.merge_outputs(store, snapshot, baseline, changes)
-        signals.finish_changes(store, snapshot, source, run, outcome, merged,
-                               prepared['local_confirmation'] if prepared else local)
+    with main_io.preview_store(store) as preview:
+        source = None
+        if prepared:
+            if prepared['previous_source'] != run['source_head']:
+                raise TaskError('Another publication changed the stopped run')
+            source = Snapshot(preview, prepared['source_head'])
+            changes = {path: source.entries.get(path) for path in prepared['touched']}
+            local = prepared['local_confirmation']
+        else:
+            prefix = '' if require_merge else runtime.data_prefix(run, run['task_id']) + 'signals/'
+            changes = main_io.workspace_changes(preview, local, run, baseline, prefix=prefix,
+                                                include_signals=outcome == 'succeeded')
+            if outcome == 'succeeded':
+                source = main_io.project_changes(preview, baseline, changes)
+                signals.check_output_evidence(preview, run, local, source=source, touched=changes)
+        if require_merge:
+            merged = main_io.merge_outputs(preview, snapshot, baseline, changes)
+            preview.tree(snapshot.commit, merged)
+            signals.finish_changes(preview, snapshot, source, run, outcome, merged, local)
 
 
 def stopped_result(store, snapshot, task_id, run_id, *, require_merge=False):

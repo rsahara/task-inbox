@@ -1,9 +1,10 @@
 """Schema 11: authority-resident inboxes, events and accepted input results."""
+from contextlib import contextmanager
 from pathlib import Path
 import tempfile
 
 from . import layout, runtime
-from .store import CONTROL, Snapshot, TaskError, digest, encode, identity, git
+from .store import CONTROL, Snapshot, Store, TaskError, digest, encode, identity, git, safe_path
 
 
 def enabled(snapshot):
@@ -171,6 +172,7 @@ def workspace_changes(store, state, run, baseline, *, prefix='', include_signals
     for path in paths:
         if not include_signals and path.startswith(runtime.data_prefix(run, task_id) + 'signals/'):
             continue
+        safe_path(path)
         target = work / path
         if target.is_symlink() or any(p.is_symlink() for p in target.parents if work in p.parents):
             raise TaskError('Run outputs cannot contain symlinks')
@@ -185,6 +187,19 @@ def workspace_changes(store, state, run, baseline, *, prefix='', include_signals
         if baseline.entries.get(path) != entry:
             changes[path] = entry
     return changes
+
+
+@contextmanager
+def preview_store(store):
+    """Keep unpublished objects out of the working repository during planning."""
+    object_format = git(store.repo, 'rev-parse', '--show-object-format')
+    objects = (store.repo / git(store.repo, 'rev-parse', '--git-path', 'objects')).resolve()
+    with tempfile.TemporaryDirectory(prefix='task-inbox-preview-') as directory:
+        git(directory, 'init', '--bare', '--object-format=' + object_format)
+        info = Path(directory) / 'objects/info'
+        (info / 'source').symlink_to(objects, target_is_directory=True)
+        (info / 'alternates').write_text('info/source\n', encoding='utf-8')
+        yield Store(directory, store.remote, store.ref.removeprefix('refs/heads/'))
 
 
 def project_changes(store, snapshot, changes):
