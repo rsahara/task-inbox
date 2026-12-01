@@ -14,6 +14,12 @@ When enabled, automatic maintenance remains a child of the owned Git command
 within the same timeout. Adapters and caller-owned Git commands must preserve
 the same contract.
 
+The direct transport reads the current authority ref from the remote and
+reuses its connected commit in a complete local repository. When it must
+fetch objects, it disables automatic maintenance for that fetch. Authority
+reads still complete shallow history before receipt reconciliation. Hosts can
+run repository maintenance separately from task execution.
+
 Authority and I/O candidates and saved worker snapshots use `git fast-import`
 to apply path changes to a pinned parent tree. Candidate creation uses a
 private ref and skips checkout, index staging, hooks, signing, and automatic

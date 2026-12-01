@@ -1,4 +1,5 @@
 """Versioned, opt-in transport boundary. No credentials or provider defaults."""
+from functools import cached_property
 import os
 from pathlib import Path
 import re
@@ -61,16 +62,46 @@ class DirectGit:
                 result[ref] = value
         return result
 
-    def fetch(self, ref, missing=False):
-        if missing and self.read_ref(ref) is None:
-            return None
-        temporary = "refs/task-runtime-fetch/" + uuid.uuid4().hex
+    @cached_property
+    def _full_object_store(self):
+        return not storage.git(self.repo, "config", "--get-regexp",
+                               r"^(extensions\.partialclone|remote\..+\.promisor)$", predicate=True)
+
+    def _has_connected_commit(self, tip):
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tip):
+            return False
+        if storage.git(self.repo, "cat-file", "--batch-check=%(objecttype)", input=tip + "\n") != "commit":
+            return False
+        # As in Git's fetch connectivity check, existing refs and alternates
+        # bound the walk. An unreferenced commit can still need objects.
         try:
-            if self.shallow_file is None:
-                self.shallow_file = (self.repo / storage.git(self.repo, 'rev-parse', '--git-path', 'shallow')).resolve()
-            history = ['--unshallow'] if ref == self.authority_ref and self.shallow_file.is_file() else []
-            storage.git(self.repo, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", *history, self.remote,
-                        ref + ":" + temporary)
+            storage.git(self.repo, "rev-list", "--objects", "--stdin", "--not", "--all", "--quiet",
+                        "--alternate-refs", input=tip + "\n")
+        except storage.GitFailure as error:
+            if error.diagnostic.get("exit_code") != 128:
+                raise
+            return False
+        return True
+
+    def fetch(self, ref, missing=False):
+        authority = ref == self.authority_ref
+        if authority and self.shallow_file is None:
+            path = storage.git(self.repo, "rev-parse", "--git-path", "shallow")
+            self.shallow_file = (self.repo / path).resolve()
+        needs_history = authority and self.shallow_file.is_file()
+        can_reuse = authority and not needs_history and self._full_object_store
+        if missing or can_reuse:
+            tip = self.read_ref(ref)
+            if tip is None and missing:
+                return None
+            if tip is not None and can_reuse and self._has_connected_commit(tip):
+                return tip
+
+        temporary = "refs/task-runtime-fetch/" + uuid.uuid4().hex
+        history = ["--unshallow"] if needs_history else []
+        try:
+            storage.git(self.repo, "fetch", "--no-auto-maintenance", "--no-tags", "--no-write-fetch-head",
+                        "--refmap=", *history, self.remote, ref + ":" + temporary)
             try:
                 return storage.git(self.repo, "rev-parse", "--verify", temporary)
             except storage.GitFailure:
