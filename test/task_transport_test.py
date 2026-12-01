@@ -113,7 +113,9 @@ class TransportValidationTest(unittest.TestCase):
 
     def test_direct_git_rejects_inexact_refs_and_malformed_listing_and_cleans_fetch_ref(self):
         direct = DirectGit(Path('/repository'), 'origin', 'refs/heads/main')
-        for output in ('a refs/heads/other', 'a refs/heads/main\nb refs/heads/main', 'malformed'):
+        first, second = 'a' * 40, 'b' * 40
+        for output in (f'{first} refs/heads/other', f'{first} refs/heads/main\n{second} refs/heads/main',
+                       'invalid-oid refs/heads/main', 'malformed'):
             with self.subTest(output=output), patch('task_runtime.transport.storage.git', return_value=output), self.assertRaises(TransportError):
                 direct.read_ref('refs/heads/main')
         with patch('task_runtime.transport.storage.git', return_value='bad'), self.assertRaises(TransportError):
@@ -184,6 +186,21 @@ class TransportValidationTest(unittest.TestCase):
 
 
 class DirectGitIsolationTests(base.RuntimeCase):
+    def test_authority_lookup_ignores_ref_suffix_matches(self):
+        other = self.sb.fetch()
+        self.add()
+        tip = self.sa.fetch()
+        self.assertNotEqual(tip, other)
+        self.git(self.remote, 'update-ref', 'refs/heads/other/refs/heads/main', other)
+        self.git(self.remote, 'update-ref', 'refs/heads/other/refs/heads/missing', other)
+
+        self.assertEqual(self.sb.fetch(), tip)
+        self.assertIsNone(self.sb.transport.read_ref('refs/heads/missing'))
+        with patch('task_runtime.transport.storage.git', wraps=storage.git) as git:
+            self.assertEqual(self.sb.fetch(), tip)
+            self.assertEqual([call.args[1] for call in git.call_args_list
+                              if call.args[1] in ('ls-remote', 'fetch')], ['ls-remote'])
+
     def test_authority_fetches_new_objects_and_reuses_verified_local_objects(self):
         with patch('task_runtime.transport.storage.git', wraps=storage.git) as git:
             tip = self.sb.fetch()

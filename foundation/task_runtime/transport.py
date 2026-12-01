@@ -43,11 +43,19 @@ class DirectGit:
 
     def read_ref(self, ref):
         rows = storage.git(self.repo, "ls-remote", "--refs", self.remote, ref).splitlines()
-        if not rows:
-            return None
-        if len(rows) != 1 or len(rows[0].split()) != 2 or rows[0].split()[1] != ref:
+        tip = None
+        for row in rows:
+            parts = row.split()
+            if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", parts[0]):
+                value, advertised_ref = parts
+                if advertised_ref == ref and tip is None:
+                    tip = value
+                    continue
+                # Git allows tail matches even for a fully qualified ref name.
+                if advertised_ref.startswith("refs/") and advertised_ref.endswith("/" + ref):
+                    continue
             raise TransportError("unsupported_transport", "exact_ref_read")
-        return rows[0].split()[0]
+        return tip
 
     def list_refs(self, prefixes):
         rows = storage.git(self.repo, "ls-remote", "--refs", self.remote,
@@ -68,8 +76,6 @@ class DirectGit:
                                r"^(extensions\.partialclone|remote\..+\.promisor)$", predicate=True)
 
     def _has_connected_commit(self, tip):
-        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tip):
-            return False
         if storage.git(self.repo, "cat-file", "--batch-check=%(objecttype)", input=tip + "\n") != "commit":
             return False
         # As in Git's fetch connectivity check, existing refs and alternates
