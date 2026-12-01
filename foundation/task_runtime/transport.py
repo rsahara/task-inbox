@@ -42,17 +42,20 @@ class DirectGit:
         return {name: True for name in CAPABILITIES}
 
     def read_ref(self, ref):
-        rows = storage.git(self.repo, "ls-remote", "--refs", self.remote, ref).splitlines()
+        output = storage.git(self.repo, "ls-remote", "--refs", self.remote, ref, binary=True, strip=False)
+        if not output:
+            return None
+        requested = os.fsencode(ref)
         tip = None
-        for row in rows:
-            parts = row.split()
-            if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", parts[0]):
+        for row in output.removesuffix(b"\n").split(b"\n"):
+            parts = row.split(b"\t")
+            if len(parts) == 2 and re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", parts[0]):
                 value, advertised_ref = parts
-                if advertised_ref == ref and tip is None:
-                    tip = value
+                if advertised_ref == requested and tip is None:
+                    tip = value.decode("ascii")
                     continue
                 # Git allows tail matches even for a fully qualified ref name.
-                if advertised_ref.startswith("refs/") and advertised_ref.endswith("/" + ref):
+                if advertised_ref.startswith(b"refs/") and advertised_ref.endswith(b"/" + requested):
                     continue
             raise TransportError("unsupported_transport", "exact_ref_read")
         return tip

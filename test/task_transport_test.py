@@ -114,9 +114,9 @@ class TransportValidationTest(unittest.TestCase):
     def test_direct_git_rejects_inexact_refs_and_malformed_listing_and_cleans_fetch_ref(self):
         direct = DirectGit(Path('/repository'), 'origin', 'refs/heads/main')
         first, second = 'a' * 40, 'b' * 40
-        for output in (f'{first} refs/heads/other', f'{first} refs/heads/main\n{second} refs/heads/main',
-                       'invalid-oid refs/heads/main', 'malformed'):
-            with self.subTest(output=output), patch('task_runtime.transport.storage.git', return_value=output), self.assertRaises(TransportError):
+        for output in (f'{first}\trefs/heads/other', f'{first}\trefs/heads/main\n{second}\trefs/heads/main',
+                       'invalid-oid\trefs/heads/main', f'{first}\trefs/heads/main\textra', 'malformed'):
+            with self.subTest(output=output), patch('task_runtime.transport.storage.git', return_value=output.encode()), self.assertRaises(TransportError):
                 direct.read_ref('refs/heads/main')
         with patch('task_runtime.transport.storage.git', return_value='bad'), self.assertRaises(TransportError):
             direct.list_refs(['refs/heads/task/'])
@@ -192,7 +192,8 @@ class DirectGitIsolationTests(base.RuntimeCase):
         tip = self.sa.fetch()
         self.assertNotEqual(tip, other)
         self.git(self.remote, 'update-ref', 'refs/heads/other/refs/heads/main', other)
-        self.git(self.remote, 'update-ref', 'refs/heads/other/refs/heads/missing', other)
+        self.git(self.remote, 'update-ref', 'refs/heads/other\u00a0branch/refs/heads/main', other)
+        self.git(self.remote, 'update-ref', 'refs/heads/other\u2028branch/refs/heads/missing', other)
 
         self.assertEqual(self.sb.fetch(), tip)
         self.assertIsNone(self.sb.transport.read_ref('refs/heads/missing'))
@@ -200,6 +201,12 @@ class DirectGitIsolationTests(base.RuntimeCase):
             self.assertEqual(self.sb.fetch(), tip)
             self.assertEqual([call.args[1] for call in git.call_args_list
                               if call.args[1] in ('ls-remote', 'fetch')], ['ls-remote'])
+
+    def test_authority_lookup_preserves_whitespace_in_git_ref_names(self):
+        tip = self.sb.fetch()
+        branch = 'team\u00a0tasks\u2028'
+        self.git(self.remote, 'update-ref', 'refs/heads/' + branch, tip)
+        self.assertEqual(Store(self.b, branch=branch).fetch(), tip)
 
     def test_authority_fetches_new_objects_and_reuses_verified_local_objects(self):
         with patch('task_runtime.transport.storage.git', wraps=storage.git) as git:
