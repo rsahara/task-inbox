@@ -106,7 +106,9 @@ class DirectGit:
             tip = self.read_ref(ref)
             if tip is None and missing:
                 return None
-            if tip is not None and can_reuse and self._has_connected_commit(tip):
+            # Another process can complete the clone during the remote lookup.
+            needs_history = authority and self.shallow_file.is_file()
+            if tip is not None and can_reuse and not needs_history and self._has_connected_commit(tip):
                 return tip
 
         temporary = "refs/task-runtime-fetch/" + uuid.uuid4().hex

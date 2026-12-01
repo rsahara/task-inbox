@@ -255,6 +255,23 @@ class DirectGitIsolationTests(base.RuntimeCase):
             self.assertIn('--unshallow', fetch)
         self.assertEqual(self.git(shallow, 'rev-parse', '--is-shallow-repository'), 'false')
 
+    def test_preflight_accepts_history_completed_during_remote_lookup(self):
+        self.add()
+        shallow = self.base / 'shallow'
+        self.command('git', 'clone', '--depth=1', '--branch=main', self.remote.as_uri(), str(shallow))
+        store = Store(shallow)
+        read_ref = store.transport.read_ref
+
+        def complete_history(ref):
+            tip = read_ref(ref)
+            self.git(shallow, 'fetch', '--no-auto-maintenance', '--unshallow', 'origin', 'main')
+            return tip
+
+        with patch.object(store.transport, 'read_ref', side_effect=complete_history) as read:
+            self.assertTrue(store.preflight()['supported'])
+        read.assert_called_once_with(store.ref)
+        self.assertEqual(self.git(shallow, 'rev-parse', '--is-shallow-repository'), 'false')
+
     def test_promisor_checkout_uses_existing_fetch_path(self):
         tip = self.sb.fetch()
         self.git(self.b, 'config', 'remote.origin.promisor', 'true')
