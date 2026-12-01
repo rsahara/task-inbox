@@ -9,7 +9,7 @@ from unittest.mock import patch
 from task_runtime_test import ROOT, RuntimeCase, cli_json_lines, unbounded_receipt_searches
 from task_runtime import cli, completion, git_support, runtime
 from task_runtime.store import GitFailure, TaskError
-from task_runtime.transport import DirectGit, TransportError
+from task_runtime.transport import TransportError
 
 
 class CliTest(RuntimeCase):
@@ -68,12 +68,14 @@ class CliTest(RuntimeCase):
     def test_generated_heartbeat_needs_no_extra_authority_ref_read(self):
         self.add(); self.start()
         authority = self.sa.ref
-        read_ref = DirectGit.read_ref
-        def read(transport, ref):
+        # Loading an authority snapshot may use a ref lookup. A separate
+        # lookup for the ID would go through Store.remote_tip.
+        read_tip = cli.Store.remote_tip
+        def read(store, ref):
             if ref == authority:
                 raise AssertionError('Heartbeat queried the authority ref to allocate an ID')
-            return read_ref(transport, ref)
-        with patch.object(DirectGit, 'read_ref', read):
+            return read_tip(store, ref)
+        with patch.object(cli.Store, 'remote_tip', read):
             beat, diagnostics = self.invoke('run', 'heartbeat', '--task', 't', '--run-id', 'r', operation=None)
         operation_id = diagnostics[0]['operation_id']
         self.assertEqual(beat['operation_id'], operation_id)
@@ -114,12 +116,12 @@ class CliTest(RuntimeCase):
         self.add(); self.start()
         payload = self.base / 'payload.json'
         payload.write_text('{}')
-        read_ref = DirectGit.read_ref
-        def read(transport, ref):
+        read_tip = cli.Store.remote_tip
+        def read(store, ref):
             if ref == self.sa.ref:
                 raise AssertionError('Stream operation queried main to allocate an ID')
-            return read_ref(transport, ref)
-        with patch.object(DirectGit, 'read_ref', read):
+            return read_tip(store, ref)
+        with patch.object(cli.Store, 'remote_tip', read):
             sent, _ = self.invoke('io', 'send', '--task', 't', '--message-id', 'one', '--kind', 'work',
                                   '--payload-file', str(payload), operation=None)
             event, _ = self.invoke('io', 'emit', '--task', 't', '--run-id', 'r', '--event-id', 'one',

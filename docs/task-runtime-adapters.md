@@ -47,7 +47,8 @@ All capabilities below are required by the full v2 lifecycle; missing tag/delete
 support is not silently treated as successful cleanup.
 
 The direct adapter assumes normal Git CLI semantics and uses the existing
-expected-old-SHA push. Its exact-ref and unique fetch-destination checks reject
+expected-old-SHA push. Preflight checks the exact ref and exercises a unique
+fetch destination even if the objects are already local. These checks reject
 gateways that ignore those reads. A gateway may still refuse a later write;
 admission is not successful unless that authority transaction is confirmed.
 Replacing a candidate push with mounted-HEAD push or weakening CAS is unsupported.

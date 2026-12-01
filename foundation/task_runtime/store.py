@@ -341,9 +341,9 @@ class Store:
     def preflight(self):
         """Read-only capability declaration + ref/object-read checks, not an ACL certification."""
         from .transport import CAPABILITIES
-        tip = self.remote_tip(self.ref)
+        tip = _read_remote(self.transport.preflight_fetch, self.ref)
         if tip:
-            snapshot = Snapshot(self, self.fetch())
+            snapshot = Snapshot(self, tip)
             config = snapshot.json(CONTROL + "/config.json")
             if config:
                 self.validate_config(config)

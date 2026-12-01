@@ -113,17 +113,19 @@ class TransportValidationTest(unittest.TestCase):
 
     def test_direct_git_rejects_inexact_refs_and_malformed_listing_and_cleans_fetch_ref(self):
         direct = DirectGit(Path('/repository'), 'origin', 'refs/heads/main')
-        for output in ('a refs/heads/other', 'a refs/heads/main\nb refs/heads/main', 'malformed'):
-            with self.subTest(output=output), patch('task_runtime.transport.storage.git', return_value=output), self.assertRaises(TransportError):
+        first, second = 'a' * 40, 'b' * 40
+        for output in (f'{first}\trefs/heads/other', f'{first}\trefs/heads/main\n{second}\trefs/heads/main',
+                       'invalid-oid\trefs/heads/main', f'{first}\trefs/heads/main\textra', 'malformed'):
+            with self.subTest(output=output), patch('task_runtime.transport.storage.git', return_value=output.encode()), self.assertRaises(TransportError):
                 direct.read_ref('refs/heads/main')
         with patch('task_runtime.transport.storage.git', return_value='bad'), self.assertRaises(TransportError):
             direct.list_refs(['refs/heads/task/'])
         with patch('task_runtime.transport.storage.git', return_value='a refs/heads/task/one\nb refs/heads/other'):
             self.assertEqual(direct.list_refs(['refs/heads/task/']), {'refs/heads/task/one': 'a'})
         error = storage.GitFailure('fixture', {'definite_rejection': False})
-        with patch('task_runtime.transport.storage.git', side_effect=['.git/shallow', '', error, '']) as git:
+        with patch('task_runtime.transport.storage.git', side_effect=['', error, '']) as git:
             with self.assertRaises(TransportError):
-                direct.fetch('refs/heads/main')
+                direct.fetch('refs/heads/other')
             self.assertEqual(git.call_args.args[1:3], ('update-ref', '-d'))
 
     def test_adapter_installation_requires_executable_absolute_path_outside_repository(self):
@@ -184,6 +186,100 @@ class TransportValidationTest(unittest.TestCase):
 
 
 class DirectGitIsolationTests(base.RuntimeCase):
+    def test_authority_lookup_ignores_ref_suffix_matches(self):
+        other = self.sb.fetch()
+        self.add()
+        tip = self.sa.fetch()
+        self.assertNotEqual(tip, other)
+        self.git(self.remote, 'update-ref', 'refs/heads/other/refs/heads/main', other)
+        self.git(self.remote, 'update-ref', 'refs/heads/other\u00a0branch/refs/heads/main', other)
+        self.git(self.remote, 'update-ref', 'refs/heads/other\u2028branch/refs/heads/missing', other)
+
+        self.assertEqual(self.sb.fetch(), tip)
+        self.assertIsNone(self.sb.transport.read_ref('refs/heads/missing'))
+        with patch('task_runtime.transport.storage.git', wraps=storage.git) as git:
+            self.assertEqual(self.sb.fetch(), tip)
+            self.assertEqual([call.args[1] for call in git.call_args_list
+                              if call.args[1] in ('ls-remote', 'fetch')], ['ls-remote'])
+
+    def test_authority_lookup_preserves_whitespace_in_git_ref_names(self):
+        tip = self.sb.fetch()
+        branch = 'team\u00a0tasks\u2028'
+        self.git(self.remote, 'update-ref', 'refs/heads/' + branch, tip)
+        self.assertEqual(Store(self.b, branch=branch).fetch(), tip)
+
+    def test_authority_fetches_new_objects_and_reuses_verified_local_objects(self):
+        with patch('task_runtime.transport.storage.git', wraps=storage.git) as git:
+            tip = self.sb.fetch()
+            fetch, = [call.args for call in git.call_args_list if call.args[1] == 'fetch']
+            self.assertIn('--no-auto-maintenance', fetch)
+            git.reset_mock()
+            self.assertEqual(self.sb.fetch(), tip)
+            self.assertEqual([call.args[1] for call in git.call_args_list
+                              if call.args[1] in ('ls-remote', 'fetch')], ['ls-remote'])
+            self.assertFalse(any(call.args[1] == 'update-ref' for call in git.call_args_list))
+            git.reset_mock()
+            self.assertTrue(self.sb.preflight()['supported'])
+            remote_calls = [call.args for call in git.call_args_list
+                            if call.args[1] in ('ls-remote', 'fetch')]
+            self.assertEqual([call[1] for call in remote_calls], ['ls-remote', 'fetch'])
+            self.assertIn('--no-auto-maintenance', remote_calls[1])
+        self.add()
+        after = self.sa.fetch()
+        self.assertNotEqual(tip, after)
+        with patch('task_runtime.transport.storage.git', wraps=storage.git) as git:
+            self.assertEqual(self.sb.fetch(), after)
+            self.assertEqual([call.args[1] for call in git.call_args_list
+                              if call.args[1] in ('ls-remote', 'fetch')], ['ls-remote', 'fetch'])
+
+    def test_present_commit_with_missing_tree_uses_fetch(self):
+        initial = self.sb.fetch()
+        self.add()
+        tip = self.sa.fetch()
+        raw = storage.git(self.a, 'cat-file', 'commit', tip, binary=True, strip=False)
+        self.assertEqual(storage.git(self.b, 'hash-object', '-t', 'commit', '-w', '--stdin', input=raw), tip)
+        self.assertNotEqual(tip, initial)
+        with patch('task_runtime.transport.storage.git', wraps=storage.git) as git:
+            self.assertEqual(self.sb.fetch(), tip)
+            self.assertTrue(any(call.args[1] == 'fetch' for call in git.call_args_list))
+        self.assertEqual(self.git(self.b, 'cat-file', '-t', tip + '^{tree}'), 'tree')
+
+    def test_shallow_authority_is_completed(self):
+        self.add()
+        shallow = self.base / 'shallow'
+        self.command('git', 'clone', '--depth=1', '--branch=main', self.remote.as_uri(), str(shallow))
+        self.assertEqual(self.git(shallow, 'rev-parse', '--is-shallow-repository'), 'true')
+        with patch('task_runtime.transport.storage.git', wraps=storage.git) as git:
+            self.assertEqual(Store(shallow).fetch(), self.sa.fetch())
+            fetch, = [call.args for call in git.call_args_list if call.args[1] == 'fetch']
+            self.assertIn('--unshallow', fetch)
+        self.assertEqual(self.git(shallow, 'rev-parse', '--is-shallow-repository'), 'false')
+
+    def test_preflight_accepts_history_completed_during_remote_lookup(self):
+        self.add()
+        shallow = self.base / 'shallow'
+        self.command('git', 'clone', '--depth=1', '--branch=main', self.remote.as_uri(), str(shallow))
+        store = Store(shallow)
+        read_ref = store.transport.read_ref
+
+        def complete_history(ref):
+            tip = read_ref(ref)
+            self.git(shallow, 'fetch', '--no-auto-maintenance', '--unshallow', 'origin', 'main')
+            return tip
+
+        with patch.object(store.transport, 'read_ref', side_effect=complete_history) as read:
+            self.assertTrue(store.preflight()['supported'])
+        read.assert_called_once_with(store.ref)
+        self.assertEqual(self.git(shallow, 'rev-parse', '--is-shallow-repository'), 'false')
+
+    def test_promisor_checkout_uses_existing_fetch_path(self):
+        tip = self.sb.fetch()
+        self.git(self.b, 'config', 'remote.origin.promisor', 'true')
+        with patch('task_runtime.transport.storage.git', wraps=storage.git) as git:
+            self.assertEqual(Store(self.b).fetch(), tip)
+            self.assertEqual([call.args[1] for call in git.call_args_list
+                              if call.args[1] in ('ls-remote', 'fetch')], ['fetch'])
+
     def test_fetch_leaves_configured_tracking_ref_and_fetch_head_untouched(self):
         initial = self.sb.fetch()
         self.git(self.b, 'update-ref', 'refs/remotes/origin/main', initial)
@@ -347,10 +443,11 @@ class RecoveryDiagnosticsTests(unittest.TestCase):
         head = c.git(c.a, "rev-parse", "HEAD")
         index = c.git(c.a, "write-tree")
         network_operations = []
+        inexact_listing = True
         def gateway(repo, *args, **kwargs):
             if args[0] in ("ls-remote", "fetch", "push"):
                 network_operations.append(args[0])
-            if args[0] == "ls-remote":
+            if args[0] == "ls-remote" and inexact_listing:
                 return original(repo, "ls-remote", "--refs", "origin", **kwargs)
             if args[0] == "fetch":
                 source = args[-1].split(":")[0]
@@ -360,11 +457,13 @@ class RecoveryDiagnosticsTests(unittest.TestCase):
                 raise TaskError("restricted fixture rejects flags and refspecs")
             return original(repo, *args, **kwargs)
         with patch.object(storage, "git", side_effect=gateway):
-            direct = Store(c.a)
             with self.assertRaisesRegex(TransportError, "unsupported_transport.*exact_ref_read"):
-                direct.preflight()
-            with self.assertRaisesRegex(TransportError, "unsupported_transport.*exact_object_fetch"):
-                c.start("blocked", store=direct)
+                Store(c.a).preflight()
+            inexact_listing = False
+            for repo in (c.a, c.b):
+                with self.subTest(repo=repo.name), self.assertRaisesRegex(
+                        TransportError, "unsupported_transport.*exact_object_fetch"):
+                    c.start("blocked-" + repo.name, store=Store(repo))
         self.assertNotIn("push", network_operations)
         self.assertEqual(before, c.sa.fetch())
         self.assertEqual(head, c.git(c.a, "rev-parse", "HEAD"))
