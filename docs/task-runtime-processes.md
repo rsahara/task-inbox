@@ -16,9 +16,11 @@ the same contract.
 
 The direct transport reads the current authority ref from the remote and
 reuses its connected commit in a complete local repository. When it must
-fetch objects, it disables automatic maintenance for that fetch. Authority
-reads still complete shallow history before receipt reconciliation. Hosts can
-run repository maintenance separately from task execution.
+fetch objects, it disables automatic maintenance for that fetch. Transport
+preflight also skips automatic maintenance while exercising the exact remote
+fetch. Authority reads still complete shallow history before receipt
+reconciliation. Hosts can run repository maintenance separately from task
+execution.
 
 Authority and I/O candidates and saved worker snapshots use `git fast-import`
 to apply path changes to a pinned parent tree. Candidate creation uses a

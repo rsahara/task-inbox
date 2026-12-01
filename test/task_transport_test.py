@@ -191,11 +191,15 @@ class DirectGitIsolationTests(base.RuntimeCase):
             self.assertIn('--no-auto-maintenance', fetch)
             git.reset_mock()
             self.assertEqual(self.sb.fetch(), tip)
-            self.assertTrue(self.sb.preflight()['supported'])
-            remote_calls = [call.args[1] for call in git.call_args_list
-                            if call.args[1] in ('ls-remote', 'fetch')]
-            self.assertEqual(remote_calls, ['ls-remote', 'ls-remote'])
+            self.assertEqual([call.args[1] for call in git.call_args_list
+                              if call.args[1] in ('ls-remote', 'fetch')], ['ls-remote'])
             self.assertFalse(any(call.args[1] == 'update-ref' for call in git.call_args_list))
+            git.reset_mock()
+            self.assertTrue(self.sb.preflight()['supported'])
+            remote_calls = [call.args for call in git.call_args_list
+                            if call.args[1] in ('ls-remote', 'fetch')]
+            self.assertEqual([call[1] for call in remote_calls], ['ls-remote', 'fetch'])
+            self.assertIn('--no-auto-maintenance', remote_calls[1])
         self.add()
         after = self.sa.fetch()
         self.assertNotEqual(tip, after)
@@ -398,10 +402,11 @@ class RecoveryDiagnosticsTests(unittest.TestCase):
         head = c.git(c.a, "rev-parse", "HEAD")
         index = c.git(c.a, "write-tree")
         network_operations = []
+        inexact_listing = True
         def gateway(repo, *args, **kwargs):
             if args[0] in ("ls-remote", "fetch", "push"):
                 network_operations.append(args[0])
-            if args[0] == "ls-remote" and repo == c.sa.repo:
+            if args[0] == "ls-remote" and inexact_listing:
                 return original(repo, "ls-remote", "--refs", "origin", **kwargs)
             if args[0] == "fetch":
                 source = args[-1].split(":")[0]
@@ -413,8 +418,11 @@ class RecoveryDiagnosticsTests(unittest.TestCase):
         with patch.object(storage, "git", side_effect=gateway):
             with self.assertRaisesRegex(TransportError, "unsupported_transport.*exact_ref_read"):
                 Store(c.a).preflight()
-            with self.assertRaisesRegex(TransportError, "unsupported_transport.*exact_object_fetch"):
-                c.start("blocked", store=Store(c.b))
+            inexact_listing = False
+            for repo in (c.a, c.b):
+                with self.subTest(repo=repo.name), self.assertRaisesRegex(
+                        TransportError, "unsupported_transport.*exact_object_fetch"):
+                    c.start("blocked-" + repo.name, store=Store(repo))
         self.assertNotIn("push", network_operations)
         self.assertEqual(before, c.sa.fetch())
         self.assertEqual(head, c.git(c.a, "rev-parse", "HEAD"))

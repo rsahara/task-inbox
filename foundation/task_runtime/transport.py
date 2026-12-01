@@ -83,13 +83,16 @@ class DirectGit:
             return False
         return True
 
-    def fetch(self, ref, missing=False):
+    def preflight_fetch(self, ref):
+        return self.fetch(ref, missing=True, reuse_local=False)
+
+    def fetch(self, ref, missing=False, *, reuse_local=True):
         authority = ref == self.authority_ref
         if authority and self.shallow_file is None:
             path = storage.git(self.repo, "rev-parse", "--git-path", "shallow")
             self.shallow_file = (self.repo / path).resolve()
         needs_history = authority and self.shallow_file.is_file()
-        can_reuse = authority and not needs_history and self._full_object_store
+        can_reuse = reuse_local and authority and not needs_history and self._full_object_store
         if missing or can_reuse:
             tip = self.read_ref(ref)
             if tip is None and missing:
@@ -184,6 +187,9 @@ class External:
             storage.git(self.repo, "check-ref-format", ref)
             oid(value, self.object_format)
         return result
+
+    def preflight_fetch(self, ref):
+        return self.fetch(ref, missing=True)
 
     def fetch(self, ref, missing=False):
         tip = self.read_ref(ref)
