@@ -42,20 +42,20 @@ class GitProcessTest(unittest.TestCase):
         path.write_text('#!' + sys.executable + '\n' + body)
         path.chmod(0o755)
 
-    def test_worktree_add_timeout_override(self):
+    def test_worktree_add_uses_the_common_git_timeout(self):
         git = runpy.run_path(str(SCRIPT))['git']
         result = subprocess.CompletedProcess([], 0, b'', b'')
-        setting = 'TASKS_GIT_WORKTREE_ADD_TIMEOUT_SECONDS'
-        with patch.dict(os.environ, {'TASKS_GIT_TIMEOUT_SECONDS': '2'}, clear=True), \
+        setting = 'TASKS_GIT_TIMEOUT_SECONDS'
+        with patch.dict(os.environ, {}, clear=True), \
                 patch.dict(git.__globals__, run_process=Mock(return_value=result)):
             process = git.__globals__['run_process']
             git(self.root, 'worktree', 'add', 'workspace', 'branch')
-            self.assertEqual(process.call_args.kwargs['timeout'], 2)
-            os.environ[setting] = '37'
-            for args, expected in [(('worktree', 'add', 'workspace', 'branch'), 37),
-                                   (('worktree', 'remove', 'workspace'), 2), (('fetch', 'origin'), 2)]:
+            self.assertEqual(process.call_args.kwargs['timeout'], 60)
+            os.environ[setting] = '2'
+            for args in [('worktree', 'add', 'workspace', 'branch'),
+                         ('worktree', 'remove', 'workspace'), ('fetch', 'origin')]:
                 git(self.root, *args)
-                self.assertEqual(process.call_args.kwargs['timeout'], expected)
+                self.assertEqual(process.call_args.kwargs['timeout'], 2)
             for invalid in ('0', 'inf', 'invalid'):
                 os.environ[setting] = invalid
                 with self.assertRaisesRegex(ValueError, setting):

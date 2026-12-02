@@ -8,6 +8,7 @@ from . import runtime
 from .store import CONTROL, Snapshot, Store, TaskError, digest, encode, identity, refs_overlap, reservation_id
 
 MAX_BYTES = 262144
+INBOX_BATCH_SIZE = 64
 
 
 class MessageConflict(TaskError):
@@ -218,30 +219,36 @@ def receipt_path(task_id, message_id, snapshot=None):
     return runtime.root(task_id, snapshot) + '/io/receipts/' + identity(message_id) + '.json'
 
 
-def inbox_messages(snapshot, prefix_path):
-    for path in sorted(snapshot.entries):
-        if path.startswith(prefix_path) and path.endswith('.json'):
-            value = snapshot.json(path)
+def inbox_messages(snapshot, prefix_path, *, receipts=None):
+    paths = sorted(path for path in snapshot.entries if path.startswith(prefix_path) and path.endswith('.json'))
+    for start in range(0, len(paths), INBOX_BATCH_SIZE):
+        messages = paths[start:start + INBOX_BATCH_SIZE]
+        receipt_paths = [receipts + path[len(prefix_path):] for path in messages] if receipts else []
+        values = snapshot.json_batch(messages + receipt_paths)
+        for path in messages:
+            value = values[path]
             if path != prefix_path + identity(value.get('id'), 'message ID') + '.json':
                 raise TaskError('Malformed task I/O message path')
-            yield value
+            if receipts is None or not values.get(receipts + value['id'] + '.json'):
+                yield value
 
 
 def pending(store, task_id, *, authority=None):
     from . import main_io, signals
     authority = authority or store.snapshot()
+    receipts = runtime.root(task_id, authority) + '/io/receipts/'
     if main_io.enabled(authority):
         snapshot, ref = authority, store.ref
         prefix_path = main_io.inbox(authority, task_id)
         cutoffs = signals.pending_cutoffs(authority, task_id)
+        rows = [m for m in inbox_messages(snapshot, prefix_path, receipts=receipts)
+                if not signals.is_superseded(m, cutoffs)]
     else:
         runtime.load_task(authority, task_id)
         stream = IOStore(store, task_id, config=authority.json(CONTROL + '/config.json'))
         snapshot, ref = stream.optional(), stream.ref
-        prefix_path, cutoffs = 'messages/', {}
-    receipts = runtime.root(task_id, authority) + '/io/receipts/'
-    rows = [m for m in inbox_messages(snapshot, prefix_path)
-            if not authority.json(receipts + m['id'] + '.json') and not signals.is_superseded(m, cutoffs)]
+        rows = [m for m in inbox_messages(snapshot, 'messages/')
+                if not authority.json(receipts + m['id'] + '.json') and not signals.is_superseded(m, {})]
     return dict(task_id=task_id, ref=ref, commit=snapshot.commit, messages=rows)
 
 

@@ -31,6 +31,8 @@ roots, data paths and I/O namespaces still apply.
 
 Messages are immutable and retained after completion to suppress duplicate
 delivery. A message is pending until main contains its accepted receipt.
+Pending lookup reads inbox messages and their main receipts from one snapshot
+in bounded Git batches. It preserves the delivery and receipt format.
 Only main's current slot/run/generation can accept a new result; heartbeat
 silence or an old stream does not grant ownership. Lease renewal and revocation
 also use main. All refs contain data; none executes a worker.
