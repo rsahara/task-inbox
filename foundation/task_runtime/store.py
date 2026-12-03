@@ -257,8 +257,14 @@ class Snapshot:
             return {}
 
         oids = list(dict.fromkeys(objects.values()))
-        output = git(self.store.repo, "cat-file", "--batch", input="\n".join(oids) + "\n",
-                     binary=True, strip=False)
+        try:
+            output = git(self.store.repo, "cat-file", "--batch", input="\n".join(oids) + "\n",
+                         binary=True, strip=False)
+        except GitFailure as error:
+            if not error.diagnostic.get("timeout"):
+                raise
+            # A shared deadline can expire even when each file fits the Git timeout.
+            return {path: self.json(path) for path in objects}
         stream = BytesIO(output)
         blobs = {}
         for oid in oids:

@@ -62,6 +62,24 @@ class MainInboxTest(RuntimeCase):
         batches = [call for call in commands.call_args_list if call.args[1:] == ('cat-file', '--batch')]
         self.assertEqual([len(call.kwargs['input'].splitlines()) for call in batches], [2 * accepted, 2])
 
+    def test_pending_falls_back_to_individual_reads_after_a_batch_timeout(self):
+        task_io.send(self.sa, 'send-first', 'viewer', 'first', 'work', {})
+        task_io.send(self.sa, 'send-second', 'viewer', 'second', 'work', {})
+        snapshot = self.sa.snapshot()
+        expired = GitFailure('Git cat-file timed out', dict(definite_rejection=False, timeout=True))
+
+        def time_out_batch(repo, *args, **kwargs):
+            if args == ('cat-file', '--batch'):
+                raise expired
+            return git(repo, *args, **kwargs)
+
+        with patch.object(storage, 'git', side_effect=time_out_batch) as commands:
+            pending = task_io.pending(self.sa, 'viewer', authority=snapshot)
+        self.assertEqual([m['id'] for m in pending['messages']], ['first', 'second'])
+        batch = next(call for call in commands.call_args_list if call.args[1:] == ('cat-file', '--batch'))
+        single_reads = [call.args[3] for call in commands.call_args_list if call.args[1:3] == ('cat-file', 'blob')]
+        self.assertTrue(set(batch.kwargs['input'].splitlines()).issubset(single_reads))
+
     def test_pending_rejects_a_missing_object_in_batch_response(self):
         task_io.send(self.sa, 'send', 'viewer', 'input', 'work', {})
         snapshot = self.sa.snapshot()
