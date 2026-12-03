@@ -246,8 +246,8 @@ class Snapshot:
         data = self.read(path)
         return default if data is None else json.loads(data)
 
-    def json_batch(self, paths):
-        """Read a bounded set of JSON files from this tree in one Git call."""
+    def read_batch(self, paths):
+        """Read existing file bytes from this tree in one Git call."""
         objects = {}
         for path in paths:
             oid = self._metadata_oid(path)
@@ -264,7 +264,7 @@ class Snapshot:
             if not error.diagnostic.get("timeout"):
                 raise
             # A shared deadline can expire even when each file fits the Git timeout.
-            return {path: self.json(path) for path in objects}
+            return {path: self.read(path) for path in objects}
         stream = BytesIO(output)
         blobs = {}
         for oid in oids:
@@ -278,7 +278,7 @@ class Snapshot:
             blobs[oid] = data
         if stream.read(1):
             raise TaskError("Unexpected output from Git metadata read")
-        return {path: json.loads(blobs[oid]) for path, oid in objects.items()}
+        return {path: blobs[oid] for path, oid in objects.items()}
 
     def metadata_snapshot(self, path, *, since=None):
         """Read retired runtime metadata from the append-only authority history."""

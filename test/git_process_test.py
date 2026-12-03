@@ -46,7 +46,7 @@ class GitProcessTest(unittest.TestCase):
         git = runpy.run_path(str(SCRIPT))['git']
         result = subprocess.CompletedProcess([], 0, b'', b'')
         setting = 'TASKS_GIT_TIMEOUT_SECONDS'
-        with patch.dict(os.environ, {}, clear=True), \
+        with patch.dict(os.environ, {'TASKS_GIT_WORKTREE_ADD_TIMEOUT_SECONDS': '7'}, clear=True), \
                 patch.dict(git.__globals__, run_process=Mock(return_value=result)):
             process = git.__globals__['run_process']
             git(self.root, 'worktree', 'add', 'workspace', 'branch')

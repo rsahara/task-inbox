@@ -8,7 +8,7 @@ from . import runtime
 from .store import CONTROL, Snapshot, Store, TaskError, digest, encode, identity, refs_overlap, reservation_id
 
 MAX_BYTES = 262144
-INBOX_BATCH_SIZE = 64
+INBOX_BATCH_SIZE = 16
 
 
 class MessageConflict(TaskError):
@@ -224,12 +224,13 @@ def inbox_messages(snapshot, prefix_path, *, receipts=None):
     for start in range(0, len(paths), INBOX_BATCH_SIZE):
         messages = paths[start:start + INBOX_BATCH_SIZE]
         receipt_paths = [receipts + path[len(prefix_path):] for path in messages] if receipts else []
-        values = snapshot.json_batch(messages + receipt_paths)
+        values = snapshot.read_batch(messages + receipt_paths)
         for path in messages:
-            value = values[path]
+            value = json.loads(values[path])
             if path != prefix_path + identity(value.get('id'), 'message ID') + '.json':
                 raise TaskError('Malformed task I/O message path')
-            if receipts is None or not values.get(receipts + value['id'] + '.json'):
+            receipt = values.get(receipts + value['id'] + '.json') if receipts is not None else None
+            if receipt is None or not json.loads(receipt):
                 yield value
 
 

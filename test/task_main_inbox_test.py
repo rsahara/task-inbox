@@ -62,6 +62,18 @@ class MainInboxTest(RuntimeCase):
         batches = [call for call in commands.call_args_list if call.args[1:] == ('cat-file', '--batch')]
         self.assertEqual([len(call.kwargs['input'].splitlines()) for call in batches], [2 * accepted, 2])
 
+    def test_inbox_batch_decodes_each_message_only_when_needed(self):
+        task_io.send(self.sa, 'send-first', 'viewer', 'first', 'work', {})
+        task_io.send(self.sa, 'send-second', 'viewer', 'second', 'work', {})
+        snapshot = self.sa.snapshot()
+        messages = task_io.inbox_messages(snapshot, main_io.inbox(snapshot, 'viewer'))
+
+        with patch.object(task_io.json, 'loads', wraps=json.loads) as loads:
+            self.assertEqual(next(messages)['id'], 'first')
+            self.assertEqual(loads.call_count, 1)
+            self.assertEqual(next(messages)['id'], 'second')
+            self.assertEqual(loads.call_count, 2)
+
     def test_pending_falls_back_to_individual_reads_after_a_batch_timeout(self):
         task_io.send(self.sa, 'send-first', 'viewer', 'first', 'work', {})
         task_io.send(self.sa, 'send-second', 'viewer', 'second', 'work', {})
