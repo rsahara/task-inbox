@@ -42,20 +42,20 @@ class GitProcessTest(unittest.TestCase):
         path.write_text('#!' + sys.executable + '\n' + body)
         path.chmod(0o755)
 
-    def test_worktree_add_timeout_override(self):
+    def test_worktree_add_uses_the_common_git_timeout(self):
         git = runpy.run_path(str(SCRIPT))['git']
         result = subprocess.CompletedProcess([], 0, b'', b'')
-        setting = 'TASKS_GIT_WORKTREE_ADD_TIMEOUT_SECONDS'
-        with patch.dict(os.environ, {'TASKS_GIT_TIMEOUT_SECONDS': '2'}, clear=True), \
+        setting = 'TASKS_GIT_TIMEOUT_SECONDS'
+        with patch.dict(os.environ, {'TASKS_GIT_WORKTREE_ADD_TIMEOUT_SECONDS': '7'}, clear=True), \
                 patch.dict(git.__globals__, run_process=Mock(return_value=result)):
             process = git.__globals__['run_process']
             git(self.root, 'worktree', 'add', 'workspace', 'branch')
-            self.assertEqual(process.call_args.kwargs['timeout'], 2)
-            os.environ[setting] = '37'
-            for args, expected in [(('worktree', 'add', 'workspace', 'branch'), 37),
-                                   (('worktree', 'remove', 'workspace'), 2), (('fetch', 'origin'), 2)]:
+            self.assertEqual(process.call_args.kwargs['timeout'], 60)
+            os.environ[setting] = '2'
+            for args in [('worktree', 'add', 'workspace', 'branch'),
+                         ('worktree', 'remove', 'workspace'), ('fetch', 'origin')]:
                 git(self.root, *args)
-                self.assertEqual(process.call_args.kwargs['timeout'], expected)
+                self.assertEqual(process.call_args.kwargs['timeout'], 2)
             for invalid in ('0', 'inf', 'invalid'):
                 os.environ[setting] = invalid
                 with self.assertRaisesRegex(ValueError, setting):
@@ -197,6 +197,26 @@ class GitProcessTest(unittest.TestCase):
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+    def test_cancellation_during_timeout_cleanup_takes_precedence(self):
+        ready = self.root / 'git-ready.pid'
+        self.fake_git(
+            'import os, pathlib, signal, sys\n'
+            'def cancel_caller(signum, frame):\n'
+            '    os.kill(os.getppid(), signal.SIGTERM)\n'
+            '    sys.exit(0)\n'
+            'signal.signal(signal.SIGTERM, cancel_caller)\n'
+            f'pathlib.Path({str(ready)!r}).write_text(str(os.getpid()))\n'
+            'signal.pause()\n'
+        )
+        result = self.call(
+            "try: git(repo, 'cat-file', '--batch')\n"
+            "except RuntimeError: print('continued after Git timeout')\n",
+            seconds='0.2', ready=ready,
+        )
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, '')
 
     def test_timeout_values_must_be_finite_positive(self):
         for value in ('0', '-1', 'nan', 'inf', 'PRIVATE_CONFIG_VALUE'):

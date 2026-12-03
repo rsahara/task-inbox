@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -229,17 +230,55 @@ class Snapshot:
         self.store, self.commit = store, commit
         self.entries = _tree_entries(store.repo, commit, recursive=True)
 
-    def read(self, path, default=None):
+    def _metadata_oid(self, path):
         item = self.entries.get(path)
         if item is None:
-            return default
+            return None
         if item[0] not in ("100644", "100755") or item[1] != "blob":
             raise TaskError("Metadata must be a regular file")
-        return git(self.store.repo, "cat-file", "blob", item[2], binary=True, strip=False)
+        return item[2]
+
+    def read(self, path, default=None):
+        oid = self._metadata_oid(path)
+        return default if oid is None else git(self.store.repo, "cat-file", "blob", oid, binary=True, strip=False)
 
     def json(self, path, default=None):
         data = self.read(path)
         return default if data is None else json.loads(data)
+
+    def read_batch(self, paths):
+        """Read existing file bytes from this tree in one Git call."""
+        objects = {}
+        for path in paths:
+            oid = self._metadata_oid(path)
+            if oid is not None:
+                objects[path] = oid
+        if not objects:
+            return {}
+
+        oids = list(dict.fromkeys(objects.values()))
+        try:
+            output = git(self.store.repo, "cat-file", "--batch", input="\n".join(oids) + "\n",
+                         binary=True, strip=False)
+        except GitFailure as error:
+            if not error.diagnostic.get("timeout"):
+                raise
+            # A shared deadline can expire even when each file fits the Git timeout.
+            return {path: self.read(path) for path in objects}
+        stream = BytesIO(output)
+        blobs = {}
+        for oid in oids:
+            header = stream.readline().split()
+            if len(header) != 3 or header[:2] != [oid.encode("ascii"), b"blob"] or not header[2].isdigit():
+                raise TaskError("Git did not return the requested metadata blob")
+            size = int(header[2])
+            data = stream.read(size)
+            if len(data) != size or stream.read(1) != b"\n":
+                raise TaskError("Incomplete Git metadata blob")
+            blobs[oid] = data
+        if stream.read(1):
+            raise TaskError("Unexpected output from Git metadata read")
+        return {path: blobs[oid] for path, oid in objects.items()}
 
     def metadata_snapshot(self, path, *, since=None):
         """Read retired runtime metadata from the append-only authority history."""

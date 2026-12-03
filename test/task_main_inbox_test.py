@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 from task_runtime_test import ROOT, RuntimeCase
 from task_runtime import interfaces, lifecycle, main_io, maintenance, runtime, signals, task_io
-from task_runtime.store import GitFailure, TaskError, encode, git
+from task_runtime import store as storage
+from task_runtime.store import GitFailure, TaskError, digest, encode, git
 
 
 def interface(required=False):
@@ -36,6 +37,73 @@ class MainInboxTest(RuntimeCase):
 
     def finish(self, rid, **kwargs):
         return runtime.publish(self.sa, 'finish-' + rid, 'source', rid, outcome='succeeded', **kwargs)
+
+    def test_pending_batches_messages_and_receipts_across_windows(self):
+        snapshot = self.sa.snapshot()
+        inbox = main_io.inbox(snapshot, 'viewer')
+        accepted = task_io.INBOX_BATCH_SIZE
+        changes = {}
+        for index in range(accepted + 2):
+            mid = f'input-{index:03}'
+            message = dict(schema_version=1, id=mid, kind='work', payload={'index': index})
+            changes[inbox + mid + '.json'] = encode(message)
+            if index < accepted:
+                receipt = task_io.receipt_path('viewer', mid, snapshot)
+                changes[receipt] = encode(dict(schema_version=2, task_id='viewer', message_id=mid,
+                    message_sha256=digest(message), run_id='finished', generation=1,
+                    result={'status': 'succeeded'}))
+        self.sa.transact('fixture-inbox', {'kind': 'fixture'}, lambda _snapshot: (changes, {}))
+        authority = self.sb.snapshot()
+        with patch.object(storage, 'git', wraps=storage.git) as commands:
+            pending = task_io.pending(self.sb, 'viewer', authority=authority)
+        self.assertEqual(pending['commit'], authority.commit)
+        self.assertEqual([m['id'] for m in pending['messages']],
+                         [f'input-{accepted:03}', f'input-{accepted + 1:03}'])
+        batches = [call for call in commands.call_args_list if call.args[1:] == ('cat-file', '--batch')]
+        self.assertEqual([len(call.kwargs['input'].splitlines()) for call in batches], [2 * accepted, 2])
+
+    def test_inbox_batch_decodes_each_message_only_when_needed(self):
+        task_io.send(self.sa, 'send-first', 'viewer', 'first', 'work', {})
+        task_io.send(self.sa, 'send-second', 'viewer', 'second', 'work', {})
+        snapshot = self.sa.snapshot()
+        messages = task_io.inbox_messages(snapshot, main_io.inbox(snapshot, 'viewer'))
+
+        with patch.object(task_io.json, 'loads', wraps=json.loads) as loads:
+            self.assertEqual(next(messages)['id'], 'first')
+            self.assertEqual(loads.call_count, 1)
+            self.assertEqual(next(messages)['id'], 'second')
+            self.assertEqual(loads.call_count, 2)
+
+    def test_pending_falls_back_to_individual_reads_after_a_batch_timeout(self):
+        task_io.send(self.sa, 'send-first', 'viewer', 'first', 'work', {})
+        task_io.send(self.sa, 'send-second', 'viewer', 'second', 'work', {})
+        snapshot = self.sa.snapshot()
+        expired = GitFailure('Git cat-file timed out', dict(definite_rejection=False, timeout=True))
+
+        def time_out_batch(repo, *args, **kwargs):
+            if args == ('cat-file', '--batch'):
+                raise expired
+            return git(repo, *args, **kwargs)
+
+        with patch.object(storage, 'git', side_effect=time_out_batch) as commands:
+            pending = task_io.pending(self.sa, 'viewer', authority=snapshot)
+        self.assertEqual([m['id'] for m in pending['messages']], ['first', 'second'])
+        batch = next(call for call in commands.call_args_list if call.args[1:] == ('cat-file', '--batch'))
+        single_reads = [call.args[3] for call in commands.call_args_list if call.args[1:3] == ('cat-file', 'blob')]
+        self.assertTrue(set(batch.kwargs['input'].splitlines()).issubset(single_reads))
+
+    def test_pending_rejects_a_missing_object_in_batch_response(self):
+        task_io.send(self.sa, 'send', 'viewer', 'input', 'work', {})
+        snapshot = self.sa.snapshot()
+
+        def missing(repo, *args, **kwargs):
+            if args == ('cat-file', '--batch'):
+                return kwargs['input'].splitlines()[0].encode() + b' missing\n'
+            return git(repo, *args, **kwargs)
+
+        with patch.object(storage, 'git', side_effect=missing), \
+                self.assertRaisesRegex(TaskError, 'did not return the requested metadata blob'):
+            task_io.pending(self.sa, 'viewer', authority=snapshot)
 
     def test_finish_accepts_a_workspace_path_with_trailing_space(self):
         self.start('with-space', task='source')

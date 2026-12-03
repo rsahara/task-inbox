@@ -213,6 +213,7 @@ def run_process(args, *, cwd=None, env=None, input=None, timeout):
             return subprocess.CompletedProcess(args, owner.process.returncode, stdout, stderr)
         except subprocess.TimeoutExpired as error:
             stdout, stderr = owner.close()
+            owner.raise_cancelled()
             raise subprocess.TimeoutExpired(args, timeout, output=stdout or error.output,
                                             stderr=stderr or error.stderr) from None
         finally:
@@ -224,8 +225,6 @@ def run_process(args, *, cwd=None, env=None, input=None, timeout):
 
 def git(repo, *args, input=None, strip=True, binary=False, predicate=False, env=None):
     setting = "TASKS_GIT_TIMEOUT_SECONDS"
-    if args[:2] == ("worktree", "add") and "TASKS_GIT_WORKTREE_ADD_TIMEOUT_SECONDS" in os.environ:
-        setting = "TASKS_GIT_WORKTREE_ADD_TIMEOUT_SECONDS"
     try:
         seconds = float(os.environ.get(setting, "60"))
     except (TypeError, ValueError):
