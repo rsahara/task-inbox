@@ -213,6 +213,7 @@ def run_process(args, *, cwd=None, env=None, input=None, timeout):
             return subprocess.CompletedProcess(args, owner.process.returncode, stdout, stderr)
         except subprocess.TimeoutExpired as error:
             stdout, stderr = owner.close()
+            owner.raise_cancelled()
             raise subprocess.TimeoutExpired(args, timeout, output=stdout or error.output,
                                             stderr=stderr or error.stderr) from None
         finally:

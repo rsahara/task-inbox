@@ -198,6 +198,26 @@ class GitProcessTest(unittest.TestCase):
             except ProcessLookupError:
                 pass
 
+    def test_cancellation_during_timeout_cleanup_takes_precedence(self):
+        ready = self.root / 'git-ready.pid'
+        self.fake_git(
+            'import os, pathlib, signal, sys\n'
+            'def cancel_caller(signum, frame):\n'
+            '    os.kill(os.getppid(), signal.SIGTERM)\n'
+            '    sys.exit(0)\n'
+            'signal.signal(signal.SIGTERM, cancel_caller)\n'
+            f'pathlib.Path({str(ready)!r}).write_text(str(os.getpid()))\n'
+            'signal.pause()\n'
+        )
+        result = self.call(
+            "try: git(repo, 'cat-file', '--batch')\n"
+            "except RuntimeError: print('continued after Git timeout')\n",
+            seconds='0.2', ready=ready,
+        )
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, '')
+
     def test_timeout_values_must_be_finite_positive(self):
         for value in ('0', '-1', 'nan', 'inf', 'PRIVATE_CONFIG_VALUE'):
             with self.subTest(value=value):

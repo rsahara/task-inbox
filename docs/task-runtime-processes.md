@@ -6,6 +6,8 @@ output or credentials. It is part of the distributable package.
 
 `TASKS_GIT_TIMEOUT_SECONDS` sets a finite positive deadline in seconds for
 each Git command, including `git worktree add`. The default is 60 seconds.
+If cancellation arrives while Git is being stopped after a timeout, the
+runtime propagates the cancellation after process cleanup.
 
 Each Git command uses `maintenance.autoDetach=false` and `gc.autoDetach=false`.
 When enabled, automatic maintenance remains a child of the owned Git command
