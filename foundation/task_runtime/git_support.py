@@ -113,7 +113,7 @@ def failure_category(stderr):
 
 
 def git_failure(operation, event, stdout, stderr, code=None, timed_out=False,
-                definite_rejection=False, launch_failed=False):
+                definite_rejection=False, launch_failed=False, group_stopped=False):
     record = {'event': event, 'operation': operation,
               'category': ('launch_failed' if launch_failed else 'timeout' if timed_out
                            else failure_category(stdout + b'\n' + stderr)),
@@ -122,6 +122,8 @@ def git_failure(operation, event, stdout, stderr, code=None, timed_out=False,
               'timeout': timed_out, 'stdout_bytes': len(stdout), 'stderr_bytes': len(stderr),
               'definite_rejection': bool(definite_rejection and code is not None and code > 0 and not timed_out),
               'output': 'omitted'}
+    if timed_out:
+        record['group_stopped'] = group_stopped
     # Emit before reconciliation/cleanup, which must not hide the first failure.
     print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True)
     if launch_failed:
@@ -214,8 +216,16 @@ def run_process(args, *, cwd=None, env=None, input=None, timeout):
         except subprocess.TimeoutExpired as error:
             stdout, stderr = owner.close()
             owner.raise_cancelled()
-            raise subprocess.TimeoutExpired(args, timeout, output=stdout or error.output,
-                                            stderr=stderr or error.stderr) from None
+            error.output, error.stderr = stdout or error.output, stderr or error.stderr
+            # A reaped leader can leave helpers in its group. Only ESRCH
+            # establishes that a new attempt will not overlap that group.
+            try:
+                os.killpg(owner.process.pid, 0)
+            except ProcessLookupError:
+                error.group_stopped = True
+            except PermissionError:
+                pass
+            raise
         finally:
             unwinding = sys.exc_info()[0] is not None
             owner.close()
@@ -238,7 +248,7 @@ def git(repo, *args, input=None, strip=True, binary=False, predicate=False, env=
         result = run_process(['git', *GIT_PROCESS_OPTIONS, *args], cwd=repo, env=env, input=data, timeout=seconds)
     except subprocess.TimeoutExpired as error:
         raise git_failure(operation, event, error.output or b'', error.stderr or b'',
-                          timed_out=True) from None
+                          timed_out=True, group_stopped=getattr(error, "group_stopped", False)) from None
     except OSError:
         raise git_failure(operation, event, b'', b'', launch_failed=True) from None
     stdout, stderr = result.stdout, result.stderr

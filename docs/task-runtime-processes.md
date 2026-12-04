@@ -22,6 +22,13 @@ fetch. Authority reads still complete shallow history before receipt
 reconciliation. Hosts can run repository maintenance separately from task
 execution.
 
+When an object fetch times out, the direct transport cleans up the Git process
+group and temporary ref. After confirming the group has disappeared, the
+runtime waits 250 ms and repeats the same ref read
+once, obtaining the current remote state. Each attempt has its own deadline.
+A heartbeat retains its single shared read retry across all stores. Pushes
+continue to use the original receipt reconciliation protocol.
+
 Authority and I/O candidates and saved worker snapshots use `git fast-import`
 to apply path changes to a pinned parent tree. Candidate creation uses a
 private ref and skips checkout, index staging, hooks, signing, and automatic

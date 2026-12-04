@@ -20,7 +20,7 @@ git = git_support.git
 GitFailure = git_support.GitFailure
 CONTROL = ".task-system"
 _LEGACY_IDENTITY_BYTES = {0xDC00 + byte: byte for byte in range(0x80, 0x100)}
-_heartbeat_read_retry = ContextVar("heartbeat_read_retry", default=False)
+_heartbeat_read_retry = ContextVar("heartbeat_read_retry", default=None)
 
 
 @contextmanager
@@ -38,11 +38,19 @@ def _read_remote(read, *args):
         return read(*args)
     except GitFailure as error:
         diagnostic = error.diagnostic
-        if (not _heartbeat_read_retry.get() or diagnostic.get("operation") not in ("fetch", "ls-remote")
-                or diagnostic.get("category") not in ("timeout", "unknown")
-                or diagnostic.get("signal") is not None):
+        # Outside heartbeat, retry only a timed-out object fetch. Inside a
+        # heartbeat all reads continue to share the original single retry.
+        budget = _heartbeat_read_retry.get()
+        operation, category = diagnostic.get("operation"), diagnostic.get("category")
+        if diagnostic.get("signal") is not None or (category == "timeout" and not diagnostic.get("group_stopped")):
             raise
-        _heartbeat_read_retry.set(False)
+        if budget is None:
+            if (operation, category) != ("fetch", "timeout"):
+                raise
+        elif budget and operation in ("fetch", "ls-remote") and category in ("timeout", "unknown"):
+            _heartbeat_read_retry.set(False)
+        else:
+            raise
         time.sleep(0.25)
         return read(*args)
 

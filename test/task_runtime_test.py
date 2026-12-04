@@ -459,14 +459,39 @@ class TaskRuntimeTest(RuntimeCase):
     def test_heartbeat_bounds_fetch_retry_and_preserves_permanent_errors(self):
         for category, attempts in [("timeout", 2), ("authentication", 1), ("policy_denied", 1)]:
             with self.subTest(category=category):
-                error = GitFailure("fetch failed", dict(operation="fetch", category=category, definite_rejection=False))
+                error = GitFailure("fetch failed", dict(operation="fetch", category=category, group_stopped=True, definite_rejection=False))
                 with patch.object(self.sa.transport, "fetch", side_effect=error) as fetch:
                     with self.assertRaises(GitFailure):
                         runtime.heartbeat(self.sa, "t", "r")
                     self.assertEqual(fetch.call_count, attempts)
                     with self.assertRaises(GitFailure):
                         self.sa.fetch()
-                    self.assertEqual(fetch.call_count, attempts + 1)
+                    self.assertEqual(fetch.call_count, attempts * 2)
+
+    def test_snapshot_retries_only_the_timed_out_read(self):
+        expected = self.sa.fetch()
+        fetch = self.sa.transport.fetch
+        calls = []
+        def transient(ref, missing):
+            calls.append((ref, missing))
+            if len(calls) == 1:
+                raise GitFailure("timeout", dict(operation="fetch", category="timeout", group_stopped=True, definite_rejection=False))
+            return fetch(ref, missing)
+        with patch.object(self.sa.transport, "fetch", side_effect=transient):
+            self.assertEqual(self.sa.snapshot().commit, expected)
+        self.assertEqual(calls, [(self.sa.ref, False)] * 2)
+
+    def test_snapshot_propagates_other_git_errors_without_retry(self):
+        for operation, category, sig, stopped in [
+                ("ls-remote", "timeout", None, True), ("fetch", "unknown", None, True),
+                ("fetch", "timeout", 15, True), ("fetch", "timeout", None, False),
+                ("update-ref", "timeout", None, True)]:
+            error = GitFailure("failure", dict(operation=operation, category=category, signal=sig,
+                                               group_stopped=stopped, definite_rejection=False))
+            with self.subTest(operation=operation, category=category, sig=sig), patch.object(
+                    self.sa.transport, "fetch", side_effect=error) as fetch, self.assertRaises(GitFailure):
+                self.sa.snapshot()
+            fetch.assert_called_once()
 
     def test_staleness_uses_observed_sha_and_monotonic_elapsed_time(self):
         task = self.add(recovery_mode="git_only")
