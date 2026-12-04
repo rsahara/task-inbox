@@ -447,6 +447,21 @@ class GitCleanupFailureTest(unittest.TestCase):
         process.stderr.close.assert_called_once()
         process.wait.assert_called_once_with(timeout=0.2)
 
+    def test_fetch_timeout_checks_group_disappearance_after_cleanup(self):
+        from task_runtime import store
+        for probe_error, stopped in [(ProcessLookupError(), True), (None, False), (PermissionError(), False)]:
+            owner = Mock()
+            owner.process.pid = 123
+            owner.process.communicate.side_effect = subprocess.TimeoutExpired('git', 1)
+            owner.close.return_value = (b'', b'')
+            with self.subTest(stopped=stopped), patch.object(self.support, 'ProcessOwner', return_value=owner), \
+                    patch.object(self.support.os, 'killpg', side_effect=probe_error) as probe:
+                with self.assertRaises(store.GitFailure) as failure:
+                    self.support.git('.', 'fetch')
+                self.assertIs(failure.exception.diagnostic['group_stopped'], stopped)
+                probe.assert_called_once_with(123, 0)
+                owner.close.assert_called()
+
     def test_owner_closes_every_pipe_even_after_close_errors_and_preserves_cancellation(self):
         owner = self.support.ProcessOwner()
         owner.process = Mock(pid=None)
