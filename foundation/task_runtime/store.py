@@ -316,8 +316,12 @@ class Snapshot:
     def introduced_at(self, path):
         """Find the original publication even after its receipt was retired."""
         self.store.require_history()
-        commit = git(self.store.repo, "log", "--full-history", "--no-merges", "-1", "--diff-filter=A",
-                     "--format=%H", self.commit, "--", ":(literal)" + safe_path(path))
+        since = self.store.issued_receipts.get(path)
+        args = ("log", "--full-history", "--no-merges", "-1", "--diff-filter=A", "--format=%H", self.commit)
+        literal = ":(literal)" + safe_path(path)
+        commit = git(self.store.repo, *args, "^" + since, "--", literal) if since else None
+        if not commit:
+            commit = git(self.store.repo, *args, "--", literal)
         if not commit:
             raise TaskError("Cannot locate the original operation receipt")
         return commit

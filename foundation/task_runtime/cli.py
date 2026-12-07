@@ -182,12 +182,15 @@ def dispatch(args):
     if generated and args.command == 'io' and args.action in ('send', 'forward', 'complete', 'emit', 'wake'):
         io_snapshot = store.snapshot()
         operation = store.new_id(io_snapshot.commit)
-    if not admission:
+    run_write = args.command == 'run' and args.action in ('publish', 'finish', 'recover')
+    if not (admission or run_write):
         return dispatch_operation(args, store, operation, io_snapshot)
 
     if operation is None:
         operation = store.new_id()
-    intent = store.local / 'cli-admissions' / args.command / (operation + '.json')
+    directory = (store.local / 'cli-admissions' / args.command if admission
+                 else store.local / 'cli-operations' / args.action)
+    intent = directory / (operation + '.json')
     if generated and operation in store.issued_ids:
         atomic_json(intent, dict(operation_id=operation, allocation_commit=store.issued_ids[operation]))
     else:
@@ -196,7 +199,7 @@ def dispatch(args):
         except FileNotFoundError:
             return dispatch_operation(args, store, operation, io_snapshot)
         if saved.get('operation_id') != operation:
-            raise TaskError('Saved CLI admission differs from the requested operation')
+            raise TaskError('Saved CLI intent differs from the requested operation')
         store.remember_allocation(operation, saved['allocation_commit'], operation_prefix='')
     result = dispatch_operation(args, store, operation, io_snapshot)
     if not result.get('needs_attention') and result.get('action') not in ('busy', 'paused'):

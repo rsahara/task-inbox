@@ -112,6 +112,41 @@ class CliTest(RuntimeCase):
         self.assertEqual(unbounded, [])
         self.assertFalse((self.sb.local / 'cli-admissions/io' / (operation + '.json')).exists())
 
+    def test_interrupted_recovery_reuses_its_issuance_commit(self):
+        self.add(); self.start()
+        args = ('run', 'recover', '--task', 't', '--run-id', 'r', '--confirm-stopped',
+                '--confirm-operations-settled', '--evidence', 'stopped')
+        with patch.object(runtime, 'recover', side_effect=TaskError('Interrupted')):
+            _, diagnostics = self.invoke(*args, operation=None, expected=1)
+        operation = diagnostics[0]['operation_id']
+        self.add('other')
+        with patch.object(git_support, 'run_process', wraps=git_support.run_process) as commands:
+            result, _ = self.invoke(*args, operation=operation)
+        self.assertEqual(result['status'], 'lost')
+        self.assertFalse(unbounded_receipt_searches(commands, operation))
+        self.assertFalse((self.sb.local / 'cli-operations/recover' / (operation + '.json')).exists())
+
+    def test_publication_replays_original_commit_after_lost_reply(self):
+        self.add(); self.start(); self.prepare(store=self.sb)
+        publish = runtime.publish
+        for action in ('publish', 'finish'):
+            args = ['run', action, '--task', 't', '--run-id', 'r']
+            if action == 'finish':
+                args.extend(['--outcome', 'succeeded'])
+            accepted = {}
+            def lose_reply(*args, **kwargs):
+                accepted.update(publish(*args, **kwargs))
+                raise TaskError('Lost reply')
+            with self.subTest(action=action):
+                with patch.object(runtime, 'publish', side_effect=lose_reply):
+                    _, diagnostics = self.invoke(*args, operation=None, expected=1)
+                operation = diagnostics[0]['operation_id']
+                with patch.object(git_support, 'run_process', wraps=git_support.run_process) as commands:
+                    replay, _ = self.invoke(*args, operation=operation)
+                self.assertEqual(replay['authority_commit'], accepted['authority_commit'])
+                self.assertFalse(unbounded_receipt_searches(commands, operation))
+                self.assertFalse((self.sb.local / 'cli-operations' / action / (operation + '.json')).exists())
+
     def test_generated_stream_io_ids_use_the_existing_authority_read(self):
         self.add(); self.start()
         payload = self.base / 'payload.json'
