@@ -2,7 +2,7 @@
 
 Status: initial design draft.
 
-A producer finishes its submission when its input is saved in the destination inbox. A task reads a batch of inputs, does its work, and saves the data it owns. On successful return, the runner removes the inputs the task reports as completed. The completion of a downstream task is outside the producer's lifecycle.
+A producer names the destination inbox and pushes one or more inputs. Its submission finishes when the destination saves the batch. A task reads a batch of inputs, does its work, and saves the data it owns. On successful return, the runner removes the inputs the task reports as completed. All task-to-task delivery uses an explicit push. There is no subscription registry or automatic forwarding of outputs or signals.
 
 The first installation starts with empty state. Each task run starts from a clean checkout of the latest fetched source `main`. Runtime operations write zero commits to that branch. The source repository contains task instructions for the LLM, tools, scripts, environment definitions, and an optional shared Actions workflow. Each task controls access to its own data repository and any external services.
 
@@ -12,31 +12,45 @@ The first installation starts with empty state. Each task run starts from a clea
 | --- | --- |
 | `main` | Task definitions, handled inbox kinds, owned/read signal types, priority, instructions, and execution requirements |
 | `task-inbox/runtime` | One repository-wide execution slot, its generation and owner, current task run, expiry and pause settings |
-| `task-inbox/inbox/<task-id>` | Immutable inputs by ID, current revision, and compact deletion records |
+| `task-inbox/inbox/<task-id>` | One immutable record per pending entry and the current revision |
 | `task-inbox/signals/<task-id>` | Signals owned by that task |
 | `task-inbox/notify` (opt-in) | A wake notification and the shared workflow definition |
 
-Each state branch points to a single root commit. Every update replaces the snapshot. The manifest binds the snapshot to the repository, branch role, task ID where applicable, and a monotonically increasing revision. Removed inputs retain their ID and original input hash to identify late retries. Old Git objects can remain on the host until garbage collection. Capacity planning must account for the current inbox and deletion records.
+Each state branch points to a single root commit. Every update replaces the snapshot. The manifest binds the snapshot to the repository, branch role, task ID where applicable, and a monotonically increasing revision. Removing an inbox entry drops its record from the live tree. Old Git objects can remain on the host until garbage collection.
 
-The Git transport reads an explicit ref and its tree at depth one. It builds a new tree from that snapshot and creates a commit with no parent. Publication uses an atomic expected-old-OID comparison, equivalent to `git push --force-with-lease=<ref>:<expected> <remote> <candidate>:<ref>`. An empty expected value creates the ref only if it is absent. On conflict, fetch the new tip and reapply the operation. On a lost reply, inspect the current records before retrying. A read failure cannot establish absence. A transport implemented through a host API must support the same conditional root replacement. The runtime, inbox and signal reads do not require commit ancestry.
+The Git transport reads an explicit ref and its tree at depth one. It builds a new tree from that snapshot and creates a commit with no parent. Publication uses an atomic expected-old-OID comparison, equivalent to `git push --force-with-lease=<ref>:<expected> <remote> <candidate>:<ref>`. An empty expected value creates the ref only if it is absent. A rejected comparison means the writer can fetch the new tip and reapply its operation. A lost reply requires checking the outcome of that specific operation. A read failure cannot establish absence. A transport implemented through a host API must support the same conditional root replacement. The runtime, inbox and signal reads do not require commit ancestry.
+
+### Branch layout and write contention
+
+| Layout | Which writes compete for the same tip? |
+| --- | --- |
+| One inbox branch per destination (initial design) | Two posts to B, or a post to B and B's cleanup. A post to C or a heartbeat can proceed independently. |
+| One branch for all inboxes, one directory per task | All posts and inbox cleanups compete. A single snapshot can publish changes to several inboxes together if the caller submits them together. Heartbeats can still use a separate branch. |
+| One branch for all runtime state | A post to any task, a signal update, and a heartbeat all advance the same tip. A single branch simplifies discovery and gives one consistent snapshot. |
+
+Keep one long-lived inbox branch per destination. Batch entries already available for the same destination into one push and remove the completed subset in one push at finish. Prepare payloads before reading the tip and keep the read-to-push interval short. After a definite competing update, retry the Git operation with bounded, randomized backoff. The task and its LLM run once for this attempt. Writers need no lock during task execution.
 
 ## Inbox batches and atomicity
 
-An inbox entry has a destination, producer-supplied ID, kind, small input or a reference such as repository/commit/path, and registration metadata. Reusing an ID with the same input is a retry. Reusing it with different input is a conflict. The input hash covers immutable producer input and excludes the registration time and revision assigned by the store.
+The producer supplies a destination, kind, and payload or a reference such as repository/commit/path. Each new submission appends a new occurrence, including when two payloads are identical. Reprocessing the same input can produce a different output. The sender can push either result without supplying an output ID or a deduplication key.
 
-1. At task start, fetch the inbox once and capture the selected entries with their IDs, input hashes and payloads or references. This is the batch the worker receives.
+The inbox writer allocates a fresh storage path for each occurrence, for example `items/<random-batch-token>/<ordinal>.json`. It chooses the token once per add call and retains the paths during that call's Git retries. Paths are immutable and never recycled. A list or get operation can expose the path for selection, and the record includes registration metadata. A new add call receives fresh paths. The inbox keeps no deletion ledger.
+
+1. At task start, fetch the inbox once and capture the selected paths and their payloads or references. The worker can refer to an entry by its position in this captured batch.
 2. The task processes the batch and saves its business outputs. On normal return it identifies the subset durably completed. Failure, cancellation, or an indeterminate result leaves the batch available for a later run.
-3. At finish, fetch the **current** inbox. For the completed subset, verify membership and input hashes against the captured batch. Replace the matching live records with deletion records in one candidate snapshot. Preserve arrivals, skipped inputs, and unrelated concurrent changes. An already removed matching record needs no further change.
-4. Push the candidate against the tip just fetched. The remote sees the whole cleanup in one update. A competing push causes a fresh read and rebuild using the same completed subset. If the reply is lost, inspect the deletion records. A retry limit leaves unconfirmed cleanup visible in the run's response.
+3. At finish, resolve the completed positions against the captured batch and fetch the **current** inbox. Remove only the corresponding captured paths still present. Preserve arrivals, skipped inputs, and unrelated concurrent changes. A previously removed path already satisfies cleanup.
+4. Push the candidate against the tip just fetched. The remote sees the whole cleanup in one update. A competing push causes a fresh read and rebuild using the same completed subset. After a lost cleanup reply, a successful read showing the paths absent confirms the desired state. Any remaining captured paths can be removed safely. Report unconfirmed cleanup if the retry limit is reached.
 
-For example, a worker captures A and B, completes A, and receives C while it is working. One conditional update removes A from the live inbox. B and C remain. The sender has no acknowledgement to wait for.
+For example, a worker captures two posts with identical text. It completes only the first. A third copy arrives during processing. Removing the first captured path in a single conditional update leaves the other two copies available.
+
+An add with a lost push reply has different recovery rules from cleanup. If a fresh read finds the attempted candidate at the tip, or any of its fresh paths with the submitted contents, the whole submitted batch was saved atomically. The remaining paths may already have been consumed. If delivery cannot be confirmed, return an unknown outcome. Automatically repeating an unconfirmed add could recreate consumed work. A caller who deliberately submits again creates another post.
 
 | Scope | Atomicity in this design |
 | --- | --- |
 | Adding a batch to one inbox, or removing a completed subset from one inbox | One tree, one new root commit, one conditional ref update. Readers see the snapshot before or after the update. |
-| Sending to task B and removing the source inputs from task A | Two independently durable operations in the initial design. A crash between them can cause A to send again. A producer can reuse a stable destination ID and the same payload when the same logical request is easy to identify. |
+| Sending to task B and removing the source inputs from task A | Two independently durable operations in the initial design. A crash between them can cause A to send again. Both sends are valid, even if the regenerated outputs differ. |
 | Grouping several Git ref changes on one remote | Git can apply them together with `git push --atomic` if the server supports it. This requires preparing every candidate, comparing every expected tip and retrying the group on conflict. Grouping a downstream send with cleanup would defer that send until finish. It is outside the initial protocol. |
-| Executing an LLM, updating a separate data repo or calling an external service | These operations complete independently of the inbox push. Tasks that need replay protection can store an operation ID or look up their previously saved result. A task processing the same input again is a supported recovery case. |
+| Executing an LLM, updating a separate data repo or calling an external service | These operations complete independently of the inbox push. A task can look up its own saved result if its business rules require it. A task processing the same input again is a supported recovery case. |
 
 ## Operations and ownership
 
@@ -70,8 +84,9 @@ The workflow listens for pushes to the notify branch and for manual dispatch. Th
 
 ## Acceptance checks for implementation
 
-- Two shallow clones can add concurrently, remove a completed subset amid new arrivals, and recover after a lost push reply. Each state ref has one reachable commit and source main retains its OID.
-- Stop a producer after a downstream push but before source cleanup. Its input remains available. Replaying the same destination ID and payload preserves one destination entry. Tasks must tolerate replay when a stable operation identity is unavailable.
+- From two shallow clones, submit identical payloads to one inbox, force a competing tip update, and verify both posts survive. Complete one captured post while a third identical post arrives. The other two remain. A push to a different inbox and a runtime heartbeat do not force an inbox retry. Each state ref has one reachable commit and source main retains its OID.
+- Lose an add reply after publication and consume the entire batch before the sender checks. The sender reports an unknown outcome without appending again. A lost cleanup reply can be reconciled by reading the remaining captured paths.
+- Stop a producer after a downstream push but before source cleanup. Rerun it with a different output and explicitly push again. Both deliveries are valid. Publishing a signal or saving an output alone delivers nothing to another inbox.
 - Competing starts produce one valid slot owner. Verify heartbeat/takeover races, absence of heartbeats between tasks, and rejection of stale runtime writes.
 - Verify batch failure, partial completion, priority ordering and once-per-runner execution. New input for an already attempted task survives until the next invocation.
 - In an authorized GitHub test repository, verify the chosen credential and branch rules, the single shared workflow, external notification and manual start, and runner-internal sends that produce no additional Actions run.
