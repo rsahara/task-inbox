@@ -20,7 +20,7 @@ For example, the issue repo `cases` enables `feedback` from the task repo `workf
 
 | Repository and ref | Contents |
 | --- | --- |
-| Task repo · `main` | Task sources and definition metadata |
+| Task repo · configured branch (default `main`) | Task sources and definition metadata |
 | Issue repo · `main` | Trusted task repo mappings, enabled entries and one optional shared workflow |
 | Issue repo · `issues/<issue-id>` | One open issue in `issue.json`. The branch name stays fixed across assignee changes. |
 | Issue repo · `task-inbox/runtime/<entry-id>` | One reusable lease. The snapshot holds the revision, generation, idle or active state, active owner, lease expiry and fixed run deadline. |
@@ -30,7 +30,7 @@ Task and entry IDs must match `^[a-z0-9][a-z0-9_-]*$`. Entry IDs are unique with
 
 Every live issue and runtime branch points to a single parentless snapshot commit. Each update advances a revision. Create only if absent, update or delete only against the fetched tip, using `git push --force-with-lease=<ref>:<expected>`. The initial expected value is empty. Execution writes zero commits to either main. An initial installation needs no issue or runtime branches.
 
-Each task uses the supplied clone and starts from a clean, depth-one checkout of the latest fetched task repo main. Pin the SHA for that task. The environment isolates concurrently used clones and their caches. The runner creates no linked worktrees. Operators wait for affected runs to finish before changing task logic, arguments or workflow configuration. Behavior across incompatible mid-run changes is undefined.
+The runner resolves `task_repos.<task_repo>.branch` from the issue repo's `task-inbox.json` at admission. It defaults to `main` when omitted. Only this trusted configuration can select the branch. A missing configured branch fails the run. Each task uses the supplied clone and starts from a clean, depth-one checkout of the latest fetched tip of that branch. Pin the SHA for that task. The environment isolates concurrently used clones and their caches. The runner creates no linked worktrees. Operators wait for affected runs to finish before changing task logic, arguments or workflow configuration. Behavior across incompatible mid-run changes is undefined.
 
 ### Git transport
 
@@ -139,7 +139,7 @@ Install one workflow file for all entries on the **issue repo's default branch `
 1. A feedback client publishes issues in the issue repo. A submission that only saves data ends here. Issue branch pushes do not match the notification filter.
 2. To wake an entry, a trusted sender obtains the current **issue repo main** commit, using a shallow fetch if needed. Push a new lightweight tag such as `refs/tags/task-inbox/notify/feedback/b7d2f18c` pointing to that commit, create-only. The temporary suffix prevents a leftover tag from blocking a later wake. Return issue and notification results separately. Retry a failed wake independently of the saved issues.
 3. Listen for [tag pushes](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push) matching `task-inbox/notify/*/*`. Ignore deletion events. Restrict tag creation to trusted integrations because GitHub selects the workflow from the tagged commit before any job checks run. Validate the tag shape and entry against the issue repo's main configuration.
-4. Attempt cleanup of the temporary tag against its event OID, even if the entry will be busy. Call the same `run start` as a CLI caller in the issue repo. The runner fetches each task's source from the configured **task repo main** at depth one. All lease and issue writes stay in the issue repo. Waiting for Actions capacity consumes no lease time.
+4. Attempt cleanup of the temporary tag against its event OID, even if the entry will be busy. Call the same `run start` as a CLI caller in the issue repo. The runner fetches each task's source from the configured **task repo branch** at depth one. All lease and issue writes stay in the issue repo. Waiting for Actions capacity consumes no lease time.
 
 The wake costs one tag creation push, a main fetch if needed and one cleanup push by the job. A sender needs credentials allowed to trigger Actions. [Pushes using the repository's `GITHUB_TOKEN`](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow) normally suppress new workflow runs. The job needs write access to the issue repo for cleanup and runtime operations. Provide read access to a separate private task repo when needed.
 
@@ -155,7 +155,7 @@ The issue repo `cases` enables two entries, `feedback` and `report`, from the ta
 
 **Initial scope.** The runner executes queued tasks from the run’s originating task repo. Use a qualified task reference for each queue target from the outset. Reject an unsupported external target explicitly while the caller can still revise the step.
 
-**Future extension.** The originating runner could resolve an approved target such as `{task_repo: "report-tools", task_id: "render"}`, fetch that task repo’s main at depth one and pin the revision it executes. The original issue repo retains the entry lease and issue writes. The runner keeps the same queue and run ID. The external repo supplies task source. Starting a separately owned run in another repo would be an explicit start with a separate lifecycle.
+**Future extension.** The originating runner could resolve an approved target such as `{task_repo: "report-tools", task_id: "render"}`, fetch that task repo’s configured branch at depth one and pin the revision it executes. The original issue repo retains the entry lease and issue writes. The runner keeps the same queue and run ID. The external repo supplies task source. Starting a separately owned run in another repo would be an explicit start with a separate lifecycle.
 
 ## Implementation acceptance checks
 

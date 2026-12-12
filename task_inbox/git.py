@@ -61,6 +61,16 @@ def oid(value):
     return value
 
 
+def source_branch(value):
+    """Accept short branch names only. Never interpret a refspec or revision."""
+    if (not isinstance(value, str) or value == "HEAD" or value.startswith("refs/")
+            or ".." in value or value.endswith(".")
+            or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", part)
+                   or part.endswith(".lock") for part in value.split("/"))):
+        raise Error("invalid_source_branch")
+    return value
+
+
 class Git:
     def __init__(self, repo):
         self.path = Path(repo).resolve()
@@ -71,23 +81,33 @@ class Git:
             raise Error("multiple_push_destinations")
 
     def fetch(self, refs):
+        return self._fetch(refs, shallow=refs == [MAIN])
+
+    def _fetch(self, refs, *, shallow):
         if not refs:
             return {}
         specs = []
         for ref in refs:
-            if not re.fullmatch(r"refs/(?:heads|tags)/[a-zA-Z0-9_/-]+\*?", ref):
+            if shallow:
+                # Source branches are always exact, including names under runtime/.
+                source_branch(ref.removeprefix("refs/heads/"))
+                pattern = ref
+            elif not re.fullmatch(r"refs/(?:heads|tags)/[a-zA-Z0-9_/-]+\*?", ref):
                 raise Error("invalid_ref")
-            # A wildcard also succeeds on a fresh repo with no runtime branch.
-            pattern = ref + "*" if ref.startswith(RUNTIME) and not ref.endswith("*") else ref
+            else:
+                # A wildcard also succeeds on a fresh repo with no runtime branch.
+                pattern = ref + "*" if ref.startswith(RUNTIME) and not ref.endswith("*") else ref
             specs.append("+" + pattern + ":" + CACHE + pattern)
 
         options = ["fetch", "--no-tags", "--prune", "--no-recurse-submodules",
                    "--no-write-fetch-head", "--refmap="]
-        if refs == [MAIN]:
+        if shallow:
             options.append("--depth=1")
         result = git(self.path, *options, "origin", *specs, check=False)
         if result.returncode:
             missing = b"couldn't find remote ref" in result.stderr
+            if missing and shallow:
+                raise Error("branch_not_found", ref=refs[0])
             if missing and all(r.startswith(ISSUES) and not r.endswith("*") for r in refs):
                 current = self.fetch([ISSUES + "*"])
                 return {r: current[r] for r in refs if r in current}
@@ -185,9 +205,10 @@ class Git:
             code = "access_denied"
         raise PushError(code, accepted, unknown)
 
-    def checkout(self):
+    def checkout(self, branch="main"):
         if git(self.path, "status", "--porcelain", "--untracked-files=normal").stdout:
             raise Error("dirty_source")
-        sha = self.fetch([MAIN])[MAIN]
+        ref = "refs/heads/" + source_branch(branch)
+        sha = self._fetch([ref], shallow=True)[ref]
         git(self.path, "checkout", "-q", "--detach", sha)
         return sha

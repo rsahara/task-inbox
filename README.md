@@ -4,7 +4,7 @@ Run a queue of tasks against a Git-backed issue inbox. The **task repo** supplie
 task definitions. The **issue repo** holds the issues, entry leases and optional
 automation. They can be the same repository. A run writes to neither main branch.
 
-**Alpha 1** implements [the v2 design](DESIGN.md). Test with new repositories
+**Alpha 2** implements [the v2 design](DESIGN.md). Test with new repositories
 and synthetic inputs. The Git layout and worker contract may change before
 stable release. v1 data is not imported.
 
@@ -19,16 +19,16 @@ Use the standalone Python application or install the wheel in a dedicated
 environment. Both contain the same CLI. No PyPI lookup is needed.
 
 ```sh
-python3 task-inbox-2.0.0a1.pyz --version
+python3 task-inbox-2.0.0a2.pyz --version
 
 python3 -m venv .venv
-.venv/bin/python -m pip install --no-index task_inbox-2.0.0a1-py3-none-any.whl
+.venv/bin/python -m pip install --no-index task_inbox-2.0.0a2-py3-none-any.whl
 .venv/bin/task-inbox --version
 ```
 
-Expected output is `task-inbox 2.0.0a1` (release label `v2.0.0-alpha.1`).
+Expected output is `task-inbox 2.0.0a2` (release label `v2.0.0-alpha.2`).
 In the examples below, replace `bin/task-inbox` with the installed command
-or `python3 /absolute/path/to/task-inbox-2.0.0a1.pyz` when using a distribution.
+or `python3 /absolute/path/to/task-inbox-2.0.0a2.pyz` when using a distribution.
 
 ## Requirements
 
@@ -154,9 +154,23 @@ access to its own origin.
 bin/task-inbox --repo /path/to/cases run start feedback --source defs=/path/to/defs
 ```
 
-The runner fetches the issue repo main configuration, resolves the entry and
-claims the lease. Before each task it fetches the latest task main at depth
-one and checks it out detached at that SHA in the supplied clone. A dirty
+The issue repo always provides `task-inbox.json` from `main`. By default the
+runner reads task sources from `main` too. To try a different branch, set
+`task_repos` in that trusted file. For example, this configuration uses `v2`
+for every task from `defs`.
+
+```json
+{
+  "issue_repo": "cases",
+  "task_repos": {"defs": {"branch": "v2"}},
+  "entrypoints": {"feedback": {"task_repo": "defs", "task_id": "intake"}}
+}
+```
+
+Use a short branch name such as `v2` or `release/v2.1`. The runner resolves
+the entry and branch once at admission. Each task fetches that branch at
+depth one and checks out the fetched SHA detached in the supplied clone.
+A missing branch fails the run. Parameters cannot change the branch. A dirty
 source clone is rejected. Keep worker output outside that checkout and change
 task logic only between runs. The runner never creates a worktree.
 
@@ -194,7 +208,7 @@ An interrupted creation followed by deletion and a retry can recreate the issue.
 
 Workers inherit the absolute command path in `TASK_INBOX` and the path to their
 JSON input in `TASK_INBOX_INPUT`. Input contains `entry_id`, `run_id`,
-`issue_repo`, `task_repo`, `task_id`, `source_sha` and an ordered `batches`
+`issue_repo`, `task_repo`, `task_id`, `source_branch`, `source_sha` and an ordered `batches`
 array. Preserve `TASK_INBOX_SESSION` in child calls so they use the supervisor's
 working set. The supervisor handles local file requests in a private temporary
 directory. Worker tools need no socket or remote API. Only the supervisor
@@ -235,7 +249,8 @@ regularly even during long worker calls, and uses `next(outcome, successors)`
 to advance or release. For the included subprocess supervisor, use
 `task_inbox.runner.execute(store, entry, params, sources)`. The source mapping
 accepts clone paths or objects with `path`, `checkout()` and `documents()`.
-The same-repo case uses the store itself as the source.
+For a custom branch, the source adapter must accept `checkout(branch=...)`
+and fetch that exact branch. The same-repo case uses the store as the source.
 
 ## Optional GitHub Actions setup
 
@@ -248,7 +263,8 @@ variable `TASK_INBOX_REF` to a reviewed release tag or full commit SHA of
 before the job runs. The template needs write access to the issue repo. For
 a separate source, configure repository variables `TASK_INBOX_SOURCE_REPO`
 (owner/name) and `TASK_INBOX_SOURCE_KEY` (e.g. `defs`). Supply a read-only
-`TASK_INBOX_SOURCE_TOKEN` secret for a separate private repository.
+`TASK_INBOX_SOURCE_TOKEN` secret for a separate private repository. The
+workflow reads the task branch from the same `task_repos` mapping.
 
 External senders can call `notify feedback` after saving their issues. A tag
 push made with the repository's `GITHUB_TOKEN` generally suppresses downstream

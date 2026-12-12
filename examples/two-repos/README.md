@@ -37,7 +37,10 @@ assigned to the sample reviewer. Use a fresh inbox. They keep the reviewed
 issues open so you can inspect the results.
 
 Use dedicated clean clones with an `origin` remote. The runner checks out
-each task repo main at its fetched SHA. The issue remote must support atomic
+the configured task branch at its fetched SHA. The default is `main`. To
+use a different source branch, add `"task_repos": {"defs": {"branch": "v2"}}`
+to the top level of `task-inbox.json` on issue repo main and put the task
+files on the corresponding branch. The issue remote must support atomic
 pushes and permit conditional updates to `issues/*` and `task-inbox/runtime/*`.
 From the starter directory, substitute your local paths:
 

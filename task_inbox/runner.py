@@ -30,8 +30,9 @@ def worker_cli(directory):
     return str(launcher)
 
 
-def definitions(source):
-    sha = source.checkout()
+def definitions(source, branch="main"):
+    # Preserve the zero-argument contract for existing main-only adapters.
+    sha = source.checkout() if branch == "main" else source.checkout(branch=branch)
     tasks, = source.documents([sha], "tasks.json")
     for key, spec in tasks.items():
         identifier(key)
@@ -65,7 +66,8 @@ def worker(run, source, sha, command):
         payload = directory / "input.json"
         write(payload, dict(entry_id=run.lease.entry, run_id=run.lease.owner,
                             issue_repo=run.issue_repo, task_repo=run.task_repo,
-                            task_id=run.current.task_id, source_sha=sha,
+                            task_id=run.current.task_id, source_branch=run.source_branch,
+                            source_sha=sha,
                             batches=run.current.batches))
         env = dict(os.environ, TASK_INBOX_SESSION=temp, TASK_INBOX_INPUT=str(payload),
                    TASK_INBOX=worker_cli(directory),
@@ -128,7 +130,7 @@ def execute(store, entry, params, sources, *, minutes=None):
     try:
         while not run.done:
             run.tick()
-            sha, tasks = definitions(source)
+            sha, tasks = definitions(source, run.source_branch)
             task = run.current.task_id
             if task not in tasks:
                 raise Error("unknown_task", task=task)

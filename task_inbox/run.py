@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from . import Error, identifier
-from .git import MAIN, TAGS, PushError, Transport, oid
+from .git import MAIN, TAGS, PushError, Transport, oid, source_branch
 from .issues import Inbox
 from .lease import Lease
 
@@ -14,6 +14,14 @@ def configuration(store):
     tip = store.fetch([MAIN])[MAIN]
     config, = store.documents([tip], "task-inbox.json")
     identifier(config.get("issue_repo"))
+    repos = config.get("task_repos", {})
+    if not isinstance(repos, dict):
+        raise Error("invalid_configuration")
+    for key, settings in repos.items():
+        identifier(key)
+        if not isinstance(settings, dict) or settings.keys() - {"branch"}:
+            raise Error("invalid_configuration")
+        source_branch(settings.get("branch", "main"))
     entries = config.get("entrypoints")
     if not isinstance(entries, dict):
         raise Error("invalid_configuration")
@@ -73,6 +81,8 @@ class Run:
         if params is not None and not isinstance(params, dict):
             raise Error("invalid_params")
         self.task_repo = target["task_repo"]
+        settings = config.get("task_repos", {}).get(self.task_repo, {})
+        self.source_branch = settings.get("branch", "main")
         self.issue_repo = config["issue_repo"]
         self.current = Step(target["task_id"], [params if params is not None else {}])
         self.waiting = {}

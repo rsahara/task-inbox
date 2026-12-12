@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from task_inbox import Error
-from task_inbox.git import Git, ISSUES, MAIN, RUNTIME, TAGS, PushError
+from task_inbox.git import Git, ISSUES, MAIN, RUNTIME, TAGS, PushError, source_branch
 from task_inbox.issues import Inbox
 from task_inbox.lease import Lease
 from task_inbox.run import Run, configuration, consume_tag, notify
@@ -313,12 +313,52 @@ class Local(unittest.TestCase):
         with self.assertRaisesRegex(Error, "duplicate_key"):
             configuration(self.store)
 
+    def test_configured_branch_is_shallow_and_does_not_fall_back(self):
+        bare, seed = self.repository("defs")
+        main = commit(seed, **{"tasks.json": {"intake": {"command": ["false"]}}})
+        source = self.clone("source", bare)
+        git(seed, "switch", "--orphan", "v2")
+        git(seed, "commit", "--allow-empty", "-qm", "root")
+        script = ('import json,os; data=json.load(open(os.environ["TASK_INBOX_INPUT"])); '
+                  'assert data["source_branch"] == "v2"')
+        (seed / "tasks.json").write_text(json.dumps({
+            "intake": {"command": ["python3", "-c", script]}}))
+        git(seed, "add", "tasks.json")
+        git(seed, "commit", "-qm", "second revision")
+        git(seed, "push", "-q", "origin", "HEAD:refs/heads/v2")
+        config = dict(CONFIG, task_repos={"defs": {"branch": "v2"}})
+        issue_main = commit(self.seed, **{"task-inbox.json": config})
+        args = ("run", "start", "feedback", "--source", f"defs={source}")
+        result = cli(self.a, *args, "--params", '{"branch":"main"}')
+        self.assertEqual(result["tasks"], ["intake"])
+        self.assertEqual(git(source, "rev-parse", "HEAD"), git(seed, "rev-parse", "HEAD"))
+        self.assertEqual(git(source, "rev-list", "--count", "HEAD"), "1")
+        self.assertEqual(git(bare, "rev-parse", MAIN), main)
+        self.assertEqual(self.tip(MAIN), issue_main)
+        self.assertFalse(self.tip(ISSUES))
+        git(seed, "push", "-q", "origin", ":refs/heads/v2")
+        self.assertEqual(cli(self.a, *args, code=1)["error"], "branch_not_found")
+        Lease(self.other, "feedback").release()
+
+    def test_source_branch_validation_before_lease(self):
+        self.assertEqual(source_branch("release/v2.1"), "release/v2.1")
+        for value in (None, 1, "", "HEAD", "refs/tags/v2", "v2*", "v2:other", "-b",
+                      "main\nref=evil", "a//b", "a..b", "a/.git", "a.lock/b", "v2."):
+            with self.subTest(value=value), self.assertRaisesRegex(Error, "invalid_source_branch"):
+                source_branch(value)
+        for repos in ([], {"defs": "v2"}, {"defs": {"branh": "v2"}}, {"defs": {"branch": "*"}}):
+            commit(self.seed, **{"task-inbox.json": dict(CONFIG, task_repos=repos)})
+            with self.assertRaisesRegex(Error, "invalid_configuration|invalid_source_branch"):
+                Run.start(self.store, "feedback")
+            self.assertFalse(self.tip(RUNTIME))
+
     def test_worker_handoff_in_separate_source(self):
         bare, seed = self.repository("defs")
         worker = r'''
 import json, os, subprocess
 from pathlib import Path
 payload = json.loads(Path(os.environ["TASK_INBOX_INPUT"]).read_text())
+assert payload["source_branch"] == "main"
 def call(*args):
     return json.loads(subprocess.check_output([os.environ["TASK_INBOX"], *args]))
 def queue(name, value):

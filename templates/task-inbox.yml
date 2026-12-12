@@ -33,11 +33,30 @@ jobs:
           ref: ${{ vars.TASK_INBOX_REF }}
           persist-credentials: false
           path: tool
+      - name: Resolve the task branch from the issue repo
+        id: task-source
+        if: vars.TASK_INBOX_SOURCE_REPO != ''
+        env:
+          SOURCE_KEY: ${{ vars.TASK_INBOX_SOURCE_KEY }}
+        shell: bash
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, subprocess
+          with open("cases/task-inbox.json", encoding="utf-8") as mapping:
+              config = json.load(mapping)
+          key = os.environ["SOURCE_KEY"]
+          if not key:
+              raise SystemExit("Set TASK_INBOX_SOURCE_KEY")
+          branch = config.get("task_repos", {}).get(key, {}).get("branch", "main")
+          ref = "refs/heads/" + branch
+          subprocess.run(["git", "check-ref-format", ref], check=True)
+          print("ref=" + ref)
+          PY
       - uses: actions/checkout@v4
         if: vars.TASK_INBOX_SOURCE_REPO != ''
         with:
           repository: ${{ vars.TASK_INBOX_SOURCE_REPO }}
-          ref: main
+          ref: ${{ steps.task-source.outputs.ref }}
           fetch-depth: 1
           token: ${{ secrets.TASK_INBOX_SOURCE_TOKEN || github.token }}
           path: source
