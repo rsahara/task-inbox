@@ -49,7 +49,9 @@ The runner owns the queue for the lifetime of the process. Tasks return successo
 
 ## Lease lifetime and Git cost
 
-Ownership starts at the successful claim and lasts through the final `next`, including time spent passing work between tasks. A contender can replace an expired lease in one expected-tip update that advances the generation. This starts a fresh run. The runner renews one timer for the whole run. The initial proposal is a 60-second renewal interval and a 300-second expiry. A short run finishes before the first renewal is due. For a long task the timer must run even if the task makes no calls to `next`.
+The default heartbeat interval is **5 minutes**. The entry lease expires **15 minutes after the last successful claim or renewal**. The runner maintains one timer from `run start` through the final `run next`, including transitions between tasks and time spent waiting for an LLM. Renewals run independently of model responses and calls to `next`. A task can run for longer than 15 minutes while renewals continue.
+
+For example, a claim at 09:00 sets the deadline to 09:15. If the 09:05 renewal fails, a successful renewal at 09:10 moves the deadline to 09:25. Failed attempts do not extend the lease. Once the deadline and clock-skew allowance have passed, the next `run start` for that entry replaces the expired owner in one conditional push, increments the generation and starts a fresh run at the entry task. Expiry alone triggers no job. If a renewal wins the race, the contender reads the new deadline and returns `busy` while the lease is live.
 
 The holder caches the last confirmed ref OID and serializes renewals and release. It can publish the next snapshot against that OID without a preceding fetch. The final push writes an idle snapshot with the revision advanced and generation retained. Keep the entry ref across runs. On a lost reply or conflict, read the current ref. Compare it with the attempted snapshot before deciding whether to retry. A newer generation can never be cleared by an old handle. Stop launching or publishing work once ownership is lost or a renewal cannot be confirmed by the local safe deadline. Reserve a clock-skew margin for expiry decisions. The lease grants one logical owner. A suspended worker can outlive its lease and still affect an external system.
 
@@ -78,7 +80,7 @@ A task repo named `workflows` declares two entrypoints, `feedback` and `report`.
 ## Implementation acceptance checks
 
 - Race two starts for one entry, including initial creation and expired-lease takeover. Only one runner may launch. A live owner returns busy. Another entry can start at the same time.
-- Trace runtime operations for three short tasks and an empty successor list with pending siblings. Expect one initial read, two successful pushes and local intermediate transitions. Exercise a long task without intermediate calls and count one push per actual renewal.
+- Trace runtime operations for three tasks completing in under five minutes, including an empty successor list with pending siblings. Expect one initial read, two successful pushes and local intermediate transitions. Simulate a 16-minute model call with successful renewals at minutes 5, 10 and 15. Verify one missed renewal followed by success, then expiry after 15 minutes without a successful update.
 - Simulate a lost claim, renewal and release reply. Confirm ambiguous outcomes by reading the single entry ref. Reject late renewals and release from an old generation.
 - Kill a runner after an issue handoff and before the next task. Start fresh at the entry and reconstruct only work discoverable in task-owned durable data. Test a data-only flow with an explicitly resubmitted parameter.
 - Test separate and shared repository roles, conditional issue deletion, qualified task references, shallow source checkouts and unchanged main refs.
