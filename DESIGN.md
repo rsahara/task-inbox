@@ -6,7 +6,7 @@
 
 | Term | Meaning and owner |
 | --- | --- |
-| **Issue repo** | The repository that owns a collection of issues. Its inbox is the set of open issue branches. task-inbox provides create, list, get, conditional update and close. |
+| **Issue repo** | The repository that owns a collection of issues. Its inbox is the set of open issue branches. task-inbox provides batch reads, local edits and conditional publication. |
 | **Task repo** | A repository of task sources, LLM instructions, scripts and environment definitions. It declares its entry tasks, owns their run state and hosts the optional GitHub Actions integration. |
 | **Entry task** | An ordinary task selected as the first task of a run. Use `entrypoints` for the configuration list of task IDs. A task repo may declare zero, one or several. |
 | **Run** | One invocation of an entry task and the queue of tasks that follows it. A runner holds the entry lease and advances that queue. Different entries can run concurrently. |
@@ -20,7 +20,7 @@ The two repo roles can share one Git remote or use different remotes. Several en
 | --- | --- |
 | Issue repo · `issues/<issue-id>` | One open issue in `issue.json`. The branch name stays fixed across assignee changes. |
 | Task repo · `main` | Task definitions, an `entrypoints` list, priorities, repository mappings and the optional shared workflow |
-| Task repo · `task-inbox/runtime/<entry-task-id>` | One reusable lease for the entry. The snapshot holds its revision, generation, idle or active state, and the active owner and expiry. |
+| Task repo · `task-inbox/runtime/<entry-task-id>` | One reusable lease for the entry. The snapshot holds its revision, generation, idle or active state, and the active owner, lease expiry and fixed run deadline. |
 | Task repo · `task-inbox/notify/<entry-task-id>` | Optional external wake for that entry, with the shared workflow file installed from task main |
 
 Every live issue, runtime and notify ref points to a single parentless snapshot commit. Each update advances a revision. Create only if absent, update or delete only against the fetched tip, using `git push --force-with-lease=<ref>:<expected>`. The initial expected value is empty. A Git CLI or host-API adapter must implement the same comparison. A task starts from a clean, depth-one checkout of the latest fetched source main and pins its SHA for that step. Execution writes zero commits to main. Initial installation starts empty.
@@ -29,9 +29,37 @@ Every live issue, runtime and notify ref points to a single parentless snapshot 
 
 Use a fresh UUID per new issue. Qualify an issue reference as `{issue_repo, issue_id}` and a task reference as `{task_repo, task_id}`. Repository keys are canonical across participating repos and resolve through trusted configuration. Short local task names are convenient at the API boundary and are resolved when the runner accepts them. The issue ID identifies a case throughout its lifetime and carries no assumption about repeatable LLM output.
 
-An issue records its title, domain state, assignee (a task reference or null), revision and task-defined data. Any task can read it. The workflow defines who may change it at each state. An assignment records responsibility. An entry start or a successor passed to the runner determines execution. Returning an issue to a different assignee is one conditional issue push containing its results and new state. A stale writer re-reads the issue and re-evaluates the transition.
+An issue records its title, domain state, assignee (a task reference or null), revision and task-defined data. Any task can read it. The workflow defines who may change it at each state. An assignment records responsibility. An entry start or a successor passed to the runner determines execution. A handoff publishes the result, new state and new assignee together on the issue branch.
 
-List open refs with `git ls-remote --heads <issue-remote> 'refs/heads/issues/*'`. A task with an explicit issue list can fetch just those refs together at depth one. For a full inbox view, batch-fetch new or changed tips and reuse cached documents. The terminal task verifies any required archive in its own store before deleting the issue branch against the archived tip. An archive failure leaves the issue open, and a newer tip makes the deletion fail.
+**Workflow design guidance.** Prefer a single predecessor for each downstream task. If several sources need the same processing, gather the inputs at one entry and have that entry queue the shared work. Two entries can otherwise send the same issue to the same task concurrently. This is guidance for task authors. Issue records need no workflow ID, and the runner need not validate a workflow graph.
+
+### Reading the inbox
+
+Use one wildcard fetch for a full inbox view. Map `+refs/heads/issues/*` into a private local namespace for this issue repo and prune stale local refs only in that namespace. The issue branches already contain one root commit each. A depth-one source checkout can use the following fetch for the issue remote named `cases`.
+
+```sh
+git fetch --no-tags --prune --no-recurse-submodules --refmap= cases \
+  '+refs/heads/issues/*:refs/task-inbox/cache/cases/*'
+```
+
+Read the fetched trees locally. A successful scan with zero matches represents an empty inbox. For a known subset, fetch just those refs together. If a ref disappears during a selective fetch, refresh the matching refs, mark missing issues as closed or absent and retry the remaining ones with a bounded retry count. A successful wildcard refresh can also supply the remaining documents. Report authorization and transport failures separately. Preserve the original expected tip of any locally edited issue across refreshes.
+
+### Staging changes and `issue push`
+
+Each task has a private working set per issue repo. Reads see its own staged changes. The usual sequence is to read a batch, make local edits, publish once at task completion, then pass the confirmed results to `run next`.
+
+| Operation | Effect |
+| --- | --- |
+| `issue list` / `issue get` | Read the selected snapshot and retain each original tip. Reuse the local working set until a refresh is requested. |
+| `issue create` / `issue update` | Stage a new issue or edit its local document. Repeated edits produce one final candidate for that issue. |
+| `issue close` | Stage removal of the version read after the task verifies any required archive. Creating and closing the same unpublished issue cancels its pending creation. |
+| `issue push` | Publish all pending creates, edits and closures for one remote in a single conditional multi-ref push. A clean working set sends nothing. |
+
+Use an explicit expected OID per ref, with an empty expectation for creates. A failed archive leaves its issue open. Deletion targets the verified tip. Each changed issue gets one new root commit or one deletion. Unrelated refs can succeed independently. Parse per-ref results, for example with `git push --porcelain`. A failing process exit code can accompany successful updates. Clear confirmed changes, retain conflicts for re-evaluation and reconcile unknown outcomes by reading the affected remote refs before retrying. Never replay a confirmed update or recreate a missing issue from a stale edit.
+
+For example, a task edits A and B, archives C and stages its closure. Another writer changes B. One `issue push` can publish A and close C while reporting a conflict for B. Only confirmed handoffs can feed successors. The task decides whether partial progress is sufficient for a successful `run next`. Otherwise it reports failure and a later entry can recover from the published issue state. A crash or timeout can discard unpublished edits. Already published changes survive.
+
+**Storage choice.** Ten open issues can take one fetch to read and one push to update. Local object and ref work scales with changed issues. A single snapshot branch with one file per issue also supports a single fetch and push and gives whole-batch atomicity, but an unrelated arrival can invalidate the entire batch. The initial design keeps one branch per issue to isolate concurrent submissions and closures.
 
 ## The run API
 
@@ -47,9 +75,13 @@ One entry admits one live run. For example, while `feedback` holds its lease, a 
 
 The runner owns the queue for the lifetime of the process. Tasks return successors such as `review({issues: [A, B]})` or `render({report_ref: R})`. A local `queue` helper may collect them for `next`. An empty successor list still advances previously queued work. Pick the lowest numerical priority first and then insertion order. Merge ordered input batches for a task already waiting and attempt each task at most once per run. Report attempts to requeue an already attempted task. On failure or cancellation, discard unstarted local work, release the owned lease if possible, and report the outcome. A failed or unconfirmed release is reported separately. A task that cannot execute is reported explicitly.
 
-## Lease lifetime and Git cost
+## Run timeout, lease lifetime and Git cost
 
-The default heartbeat interval is **5 minutes**. The entry lease expires **15 minutes after the last successful claim or renewal**. The runner maintains one timer from `run start` through the final `run next`, including transitions between tasks and time spent waiting for an LLM. Renewals run independently of model responses and calls to `next`. A task can run for longer than 15 minutes while renewals continue.
+The proposed runner setting `run_timeout_minutes` defaults to **120 minutes** from acquisition of the entry at `run start`. This budget includes the entry task, all successors, LLM calls, any task-owned loops and issue publication. The runner enforces the deadline independently of the worker. Neither a task transition nor a heartbeat resets the budget. Time waiting for an Actions job to start precedes acquisition.
+
+The default heartbeat interval is **5 minutes**. Each successful claim or renewal sets the lease expiry to the earlier of **15 minutes from that update** and **the original run deadline**. The runner renews independently of model responses and calls to `next`, including transitions between tasks. A 09:00 start has an 11:00 deadline even if the 10:55 heartbeat succeeds.
+
+At the deadline the runner stops renewals and new work, requests cancellation of the current worker and its children, discards pending local work and reports `timed_out`. Block late task results and new issue pushes. An in-flight push may have reached the remote and requires reconciliation. Release only a still-owned lease after the worker stops, otherwise rely on expiry and the next conditional claim. Apply the same deadline check before launch, publication and renewal. An Actions job limit should allow for setup and cleanup around this runner budget.
 
 For example, a claim at 09:00 sets the deadline to 09:15. If the 09:05 renewal fails, a successful renewal at 09:10 moves the deadline to 09:25. Failed attempts do not extend the lease. Once the deadline and clock-skew allowance have passed, the next `run start` for that entry replaces the expired owner in one conditional push, increments the generation and starts a fresh run at the entry task. Expiry alone triggers no job. If a renewal wins the race, the contender reads the new deadline and returns `busy` while the lease is live.
 
@@ -67,7 +99,9 @@ Install one workflow definition for all entries in the **task repo**. Keep its s
 
 An external feedback client first saves the issue in the issue repo. To wake a task it can then push a fresh notification on the chosen entry’s notify ref in the task repo. These two outcomes are returned separately. If notification fails, retry the wake without posting the issue again. A wake asks the entry to inspect its durable inputs. It creates no queued run record and carries no promise of one run per notification. The submitter can report a successful wake push immediately. The eventual start result, including `busy`, belongs to the Actions job. Direct callers of `run start` see the reason synchronously. A raw push to a separate issue repo cannot by itself trigger an Actions push workflow in the task repo.
 
-An administrator may group automatic and manual Actions jobs by entry with `cancel-in-progress: false` to reduce busy starts. If a repo-wide group coalesces wakes for different entries, the integration must rescan durable inputs for all affected entries or re-wake them individually. The Git lease also covers cooperating CLI runners. A busy or missed wake can leave saved inputs waiting until a later external wake or manual launch. Workflows requiring guaranteed delivery of individual parameter sets must retain those inputs in their own data store. Internal transitions, renewals and issue closures do not trigger another workflow. There is no schedule. Use a credential whose notification push can trigger Actions and grant the job access to the chosen issue repo when needed.
+An administrator may group automatic and manual Actions jobs by entry with `cancel-in-progress: false` to reduce busy starts. The Git lease also covers cooperating CLI runners. A busy or coalesced wake can leave saved inputs for the next external or manual start. The entry task reads pending work on its next invocation. A task that needs to pick up arrivals during the current run can refresh its inputs in a bounded loop within its own invocation. The common runner adds no polling or wake retries.
+
+Identical wake snapshots may coalesce. An up-to-date push can leave the notify ref unchanged and produce no new event. A task that must distinguish submissions can store its own identifiers in its input data. Notification coalescing leaves all saved issues intact. Internal transitions, renewals and issue closures do not trigger another workflow. There is no schedule. Use a credential whose notification push can trigger Actions and grant the job access to the chosen issue repo when needed.
 
 ## Example and future cross-repository steps
 
@@ -82,6 +116,8 @@ A task repo named `workflows` declares two entrypoints, `feedback` and `report`.
 - Race two starts for one entry, including initial creation and expired-lease takeover. Only one runner may launch. A live owner returns busy. Another entry can start at the same time.
 - Trace runtime operations for three tasks completing in under five minutes, including an empty successor list with pending siblings. Expect one initial read, two successful pushes and local intermediate transitions. Simulate a 16-minute model call with successful renewals at minutes 5, 10 and 15. Verify one missed renewal followed by success, then expiry after 15 minutes without a successful update.
 - Simulate a lost claim, renewal and release reply. Confirm ambiguous outcomes by reading the single entry ref. Reject late renewals and release from an old generation.
+- With a simulated clock, keep an LLM call blocked across successful renewals. Check the 120-minute limit, including an earlier task in the same run, a final capped renewal, cancellation, rejection of late results and takeover by a fresh start.
+- Check empty and populated wildcard fetches in a shallow clone, pruning after the last closure, and selective fetch recovery when a branch disappears. Stage creation, repeated edits and deletion, then test one multi-ref push with partial success, a lost reply and a clean second push.
 - Kill a runner after an issue handoff and before the next task. Start fresh at the entry and reconstruct only work discoverable in task-owned durable data. Test a data-only flow with an explicitly resubmitted parameter.
 - Test separate and shared repository roles, conditional issue deletion, qualified task references, shallow source checkouts and unchanged main refs.
 - On GitHub, verify opt-in delivery, a busy Actions start, coalesced notifications, manual recovery and no extra workflow starts from internal transitions.
