@@ -1,0 +1,4 @@
+{
+  "intake": {"command": ["python3", "intake.py"], "priority": 10},
+  "review": {"command": ["python3", "review.py"], "priority": 20}
+}

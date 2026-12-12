@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Build a portable CLI and an offline two-repo starter from an allowlist."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from task_inbox import __version__
+
+NAME = "task-inbox-" + __version__
+MODULES = ("__init__", "__main__", "cli", "git", "issues", "lease", "run", "runner", "session")
+EXAMPLES = ("README.md", "try.py", "issue-repo/task-inbox.json", "task-repo/tasks.json",
+            "task-repo/intake.py", "task-repo/review.py")
+
+
+def archive(output, entries, executable=False):
+    with output.open("wb") as stream:
+        if executable:
+            stream.write(b"#!/usr/bin/env python3\n")
+        with ZipFile(stream, "w") as package:
+            for name, path in sorted(entries.items()):
+                info = ZipInfo(name)
+                info.create_system = 3
+                info.external_attr = 0o100644 << 16
+                package.writestr(info, path.read_bytes(), compress_type=ZIP_DEFLATED)
+    output.chmod(0o755 if executable else 0o644)
+
+
+def build(folder, with_wheel):
+    modules = {f"task_inbox/{m}.py": ROOT / "task_inbox" / f"{m}.py" for m in MODULES}
+    app = folder / (NAME + ".pyz")
+    archive(app, {**modules, "__main__.py": modules["task_inbox/__main__.py"],
+                  "LICENSE": ROOT / "LICENSE"}, executable=True)
+    workflow = folder / "task-inbox.yml"
+    workflow.write_bytes((ROOT / "templates" / workflow.name).read_bytes())
+    example = ROOT / "examples" / "two-repos"
+    files = {name: example / name for name in EXAMPLES}
+    files.update({"task-inbox.pyz": app, "task-inbox.yml": workflow, "LICENSE": ROOT / "LICENSE"})
+    starter = NAME + "-starter"
+    archive(folder / (starter + ".zip"), {f"{starter}/{k}": v for k, v in files.items()})
+
+    if with_wheel:
+        # Do not pick up stale build/lib contents, local scripts or credentials.
+        with tempfile.TemporaryDirectory() as source:
+            for name in (*modules, "pyproject.toml", "LICENSE", "README.md"):
+                path = Path(source) / name
+                path.parent.mkdir(exist_ok=True)
+                shutil.copyfile(ROOT / name, path)
+            subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-build-isolation",
+                            "--no-index", "--no-deps", "--no-cache-dir", "--wheel-dir", str(folder),
+                            source], check=True, env={**os.environ, "SOURCE_DATE_EPOCH": "315532800"})
+        if not (folder / f"task_inbox-{__version__}-py3-none-any.whl").is_file():
+            raise RuntimeError("unexpected wheel name or version")
+    checksums = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+                 for p in sorted(folder.iterdir()) if p.is_file()]
+    (folder / "SHA256SUMS").write_text("".join(checksums), encoding="ascii")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=ROOT / "dist")
+    parser.add_argument("--wheel", action="store_true", help="also build a wheel using local build tools")
+    args = parser.parse_args()
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as scratch:
+        stage = Path(scratch)
+        build(stage, args.wheel)
+        for path in sorted(stage.iterdir()):
+            path.replace(output / path.name)
+            print(output / path.name)
+
+
+if __name__ == "__main__":
+    main()

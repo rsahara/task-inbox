@@ -1,0 +1,6 @@
+include DESIGN.md
+include bin/task-inbox bin/build-release
+include templates/task-inbox.yml
+include test/*test.py
+recursive-include examples/two-repos *.py *.json *.md
+global-exclude *.pyc

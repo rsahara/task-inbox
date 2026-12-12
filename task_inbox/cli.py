@@ -6,7 +6,7 @@ import os
 import signal
 import sys
 
-from . import Error, decode, encode, identifier
+from . import Error, __version__, decode, encode, identifier
 from .git import Git
 from .issues import Inbox
 from .run import consume_tag, notify
@@ -16,6 +16,7 @@ from .session import operate, send, write
 
 def arguments(argv):
     parser = argparse.ArgumentParser(prog="task-inbox")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--repo", default=".", help="issue repo clone (default: current directory)")
     commands = parser.add_subparsers(dest="command", required=True)
     issue = commands.add_parser("issue").add_subparsers(dest="verb", required=True)

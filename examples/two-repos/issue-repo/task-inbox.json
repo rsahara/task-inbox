@@ -1,0 +1,7 @@
+{
+  "issue_repo": "cases",
+  "entrypoints": {
+    "feedback": {"task_repo": "defs", "task_id": "intake"}
+  },
+  "run_timeout_minutes": 120
+}

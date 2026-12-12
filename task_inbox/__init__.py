@@ -4,6 +4,8 @@ import json
 import math
 import re
 
+__version__ = "2.0.0a1"
+
 
 class Error(Exception):
     def __init__(self, code, **details):

@@ -1,6 +1,7 @@
 """Execute trusted task definitions with one supervisor for the full run."""
 
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -13,6 +14,20 @@ from . import Error, identifier
 from .git import Git
 from .run import Run, configuration, entry_target
 from .session import service, write
+
+
+def worker_cli(directory):
+    """Re-enter this exact package from a worker, even for a read-only zipapp."""
+    root = Path(__file__).resolve().parents[1]
+    # Use the supervisor's interpreter and import root. Worker cwd and PATH
+    # may contain an unrelated package, or a different task-inbox release.
+    program = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
+               "from task_inbox.cli import main; raise SystemExit(main())")
+    command = shlex.join([sys.executable, "-I", "-B", "-c", program, str(root)])
+    launcher = directory / "task-inbox"
+    launcher.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding="utf-8")
+    launcher.chmod(0o700)
+    return str(launcher)
 
 
 def definitions(source):
@@ -53,7 +68,7 @@ def worker(run, source, sha, command):
                             task_id=run.current.task_id, source_sha=sha,
                             batches=run.current.batches))
         env = dict(os.environ, TASK_INBOX_SESSION=temp, TASK_INBOX_INPUT=str(payload),
-                   TASK_INBOX=str(Path(__file__).resolve().parent.parent / "bin/task-inbox"),
+                   TASK_INBOX=worker_cli(directory),
                    PYTHONDONTWRITEBYTECODE="1")
         run.tick()
         try:

@@ -27,9 +27,10 @@ jobs:
           fetch-depth: 1
           path: cases
       - uses: actions/checkout@v4
+        if: vars.TASK_INBOX_REF != ''
         with:
           repository: rsahara/task-inbox
-          ref: v2
+          ref: ${{ vars.TASK_INBOX_REF }}
           persist-credentials: false
           path: tool
       - uses: actions/checkout@v4
@@ -60,7 +61,10 @@ jobs:
           else
             args+=(-- "$ENTRY")
           fi
-          python3 tool/bin/task-inbox --repo cases run start "${args[@]}" || {
+          app=cases/tools/task-inbox.pyz
+          if [[ -f tool/bin/task-inbox ]]; then app=tool/bin/task-inbox; fi
+          python3 "$app" --version
+          python3 "$app" --repo cases run start "${args[@]}" || {
             status=$?
             if [[ "$status" != 3 ]]; then exit "$status"; fi
           }
