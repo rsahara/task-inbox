@@ -1,6 +1,6 @@
 # task-inbox v2 · Issue management and task execution with Git
 
-**Design proposal.** A task repo supplies the definitions. An issue repo owns the inbox and coordinates execution. A runner reads the definitions, runs the tasks and publishes their issue changes to the same Git repository that holds its execution lease. The core works with ordinary Git. GitHub Actions is an optional way to start a runner.
+**Initial implementation.** A task repo supplies the definitions. An issue repo owns the inbox and coordinates execution. A runner reads the definitions, runs the tasks and publishes their issue changes to the same Git repository that holds its execution lease. The core works with ordinary Git. GitHub Actions is an optional way to start a runner. See the [Python CLI and worker contract](README.md).
 
 ## Vocabulary and ownership
 
@@ -116,7 +116,7 @@ A run uses one [`git push --atomic`](https://git-scm.com/docs/git-push) with `--
 1. Check the cached owner, generation, safe lease expiry and run deadline locally. Refuse a different issue destination or a lost lease.
 2. Prepare one new parentless runtime snapshot. Advance its revision, keeping the owner, generation, lease expiry and run deadline unchanged. An issue push does not count as a heartbeat. A lease option naming an untouched ref would not protect the batch.
 3. Push the runtime revision and the staged changes together. Cache the new runtime OID on success for the next heartbeat, publication or release. Skip readback.
-4. On failure, re-read the runtime before retrying. Stop if ownership changed or expired. Resolve any issue conflict before retrying. For a lost reply, reconcile the attempted runtime and issue tips so confirmed writes are never replayed.
+4. On failure, re-read the runtime before retrying. Stop if ownership changed or expired. Resolve any issue conflict before retrying. On a lost reply, an exact match with the unique candidate runtime commit proves the entire atomic batch was accepted, even if someone has since edited an issue. If an uncertain batch cannot be reconciled, stop and leave recovery to a later run.
 
 If the next owner has already claimed the entry, the stale runtime OID causes rejection of every change. A conflict on just one issue also rejects the full batch. A server without atomic push support must fail this operation. Neither a sequence of single-ref API calls nor a preflight read offers this guarantee.
 
@@ -134,7 +134,7 @@ A [lightweight tag](https://git-scm.com/docs/git-tag) is a standard Git ref in `
 
 Install one workflow file for all entries on the **issue repo's default branch `main`**. GitHub [looks for workflows at the event's commit or ref](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows#workflow-triggers). The notification tag points to that main commit so the workflow is available without copying it to each issue or runtime branch.
 
-**Proposed tag trigger, pending GitHub verification**
+**[Opt-in workflow template](templates/task-inbox.yml), pending GitHub verification**
 
 1. A feedback client publishes issues in the issue repo. A submission that only saves data ends here. Issue branch pushes do not match the notification filter.
 2. To wake an entry, a trusted sender obtains the current **issue repo main** commit, using a shallow fetch if needed. Push a new lightweight tag such as `refs/tags/task-inbox/notify/feedback/b7d2f18c` pointing to that commit, create-only. The temporary suffix prevents a leftover tag from blocking a later wake. Return issue and notification results separately. Retry a failed wake independently of the saved issues.

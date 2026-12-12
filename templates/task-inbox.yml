@@ -1,0 +1,66 @@
+# Copy to .github/workflows/task-inbox.yml on the issue repo's main branch.
+name: task-inbox
+on:
+  push:
+    tags: ["task-inbox/notify/*/*"]
+  workflow_dispatch:
+    inputs:
+      entry:
+        description: Entry ID from task-inbox.json
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    if: >-
+      (github.event_name == 'push' && github.event.created && !github.event.deleted) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 135
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          path: cases
+      - uses: actions/checkout@v4
+        with:
+          repository: rsahara/task-inbox
+          ref: v2
+          persist-credentials: false
+          path: tool
+      - uses: actions/checkout@v4
+        if: vars.TASK_INBOX_SOURCE_REPO != ''
+        with:
+          repository: ${{ vars.TASK_INBOX_SOURCE_REPO }}
+          ref: main
+          fetch-depth: 1
+          token: ${{ secrets.TASK_INBOX_SOURCE_TOKEN || github.token }}
+          path: source
+      - name: Start the entry
+        env:
+          ENTRY: ${{ inputs.entry }}
+          SOURCE_KEY: ${{ vars.TASK_INBOX_SOURCE_KEY }}
+          SOURCE_REPO: ${{ vars.TASK_INBOX_SOURCE_REPO }}
+          GIT_AUTHOR_NAME: task-inbox
+          GIT_AUTHOR_EMAIL: task-inbox@example.invalid
+          GIT_COMMITTER_NAME: task-inbox
+          GIT_COMMITTER_EMAIL: task-inbox@example.invalid
+        shell: bash
+        run: |
+          args=()
+          if [[ -n "$SOURCE_REPO" ]]; then
+            args+=(--source "${SOURCE_KEY:?Set TASK_INBOX_SOURCE_KEY}=$PWD/source")
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            args+=(--notification "$GITHUB_REF_NAME" "$GITHUB_SHA")
+          else
+            args+=(-- "$ENTRY")
+          fi
+          python3 tool/bin/task-inbox --repo cases run start "${args[@]}" || {
+            status=$?
+            if [[ "$status" != 3 ]]; then exit "$status"; fi
+          }
