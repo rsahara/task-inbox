@@ -196,6 +196,11 @@ A zero exit requests a successful transition. Failure discards queued work.
 
 Create and update accept `--state`, `--data` (a replacement JSON object) and
 `--assignee REPO/TASK` or `--assignee -`. Update also accepts `--title`.
+Use `--data -` to read the replacement JSON object from standard input until EOF.
+For example, `bin/task-inbox issue update "$id" --data - < data.json` stages a
+large document without passing its contents as a command-line argument.
+Workers can supply the JSON through a pipe to the CLI subprocess.
+
 Use lowercase letters, digits, underscores and hyphens for keys and IDs,
 starting with a letter or digit. Issue IDs are UUIDs.
 

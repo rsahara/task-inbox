@@ -38,8 +38,9 @@ def commit(path, **files):
     return git(path, "rev-parse", "HEAD")
 
 
-def cli(repo, *args, code=0):
-    p = subprocess.run([BIN, "--repo", str(repo), *args], capture_output=True, text=True, timeout=20)
+def cli(repo, *args, code=0, stdin=None):
+    p = subprocess.run([BIN, "--repo", str(repo), *args], input=stdin,
+                       capture_output=True, text=True, timeout=20)
     if p.returncode != code:
         raise AssertionError((args, p.returncode, p.stdout, p.stderr))
     return json.loads((p.stderr if code else p.stdout).strip().splitlines()[-1])
@@ -138,6 +139,21 @@ class Local(unittest.TestCase):
         self.assertFalse(self.tip(ISSUES + j))
         a.discard(k)
         self.assertEqual(a.get(k)[0]["state"], "winner")
+
+    def test_issue_data_on_stdin(self):
+        payload = {"text": "確認" * 30000}
+        doc = cli(self.a, "issue", "create", "large", "--data", "-",
+                  stdin=json.dumps(payload, ensure_ascii=False))
+        self.assertEqual(doc["data"], payload)
+        key = doc["issue_id"]
+        updated = cli(self.a, "issue", "update", key, "--data", "-", stdin='{"version":2}')
+        self.assertEqual(updated["data"], {"version": 2})
+        for bad, error in (("", "invalid_json"), ("{", "invalid_json"),
+                           ("[]", "invalid_issue"), ("null", "invalid_issue")):
+            self.assertEqual(cli(self.a, "issue", "update", key, "--data", "-",
+                                 stdin=bad, code=1)["error"], error)
+        cli(self.a, "issue", "push")
+        self.assertEqual(cli(self.b, "issue", "get", key)[0]["data"], {"version": 2})
 
     def test_external_cli_and_dirty(self):
         k = cli(self.a, "issue", "create", "hello", "--data", '{"n":1}')["issue_id"]

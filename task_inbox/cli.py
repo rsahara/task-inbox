@@ -34,7 +34,7 @@ def arguments(argv):
             sub.add_argument("key")
             sub.add_argument("--title")
         sub.add_argument("--state")
-        sub.add_argument("--data", help="JSON object replacing task data")
+        sub.add_argument("--data", help="JSON object replacing task data, or - to read from stdin")
         sub.add_argument("--assignee", help="repo/task or - to clear")
     issue.add_parser("close").add_argument("key")
     issue.add_parser("push")
@@ -68,7 +68,12 @@ def issue_request(args):
         for name in ("title", "state"):
             if getattr(args, name) is not None:
                 fields[name] = getattr(args, name)
-        if args.data is not None:
+        if args.data == "-":
+            data = decode(sys.stdin.buffer.read())
+            if not isinstance(data, dict):
+                raise Error("invalid_issue")
+            fields["data"] = data
+        elif args.data is not None:
             fields["data"] = decode(args.data)
         if args.assignee is not None:
             fields["assignee"] = None if args.assignee == "-" else reference(args.assignee)
