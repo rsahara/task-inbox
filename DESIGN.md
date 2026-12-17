@@ -1,6 +1,6 @@
 # task-inbox v2 · Issue management and task execution with Git
 
-**Initial implementation.** A task repo supplies the definitions. An issue repo owns the inbox and coordinates execution. A runner reads the definitions, runs the tasks and publishes their issue changes to the same Git repository that holds its execution lease. The core works with ordinary Git. GitHub Actions is an optional way to start a runner. See the [Python CLI and worker contract](README.md).
+A task repo supplies the definitions. An issue repo owns the inbox and coordinates execution. A runner reads the definitions, runs the tasks and publishes their issue changes to the same Git repository that holds its execution lease. The core works with ordinary Git. GitHub Actions is an optional way to start a runner. See the [Python CLI and worker contract](docs/reference.md).
 
 ## Vocabulary and ownership
 

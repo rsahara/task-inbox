@@ -1,4 +1,5 @@
-include DESIGN.md
+include DESIGN.md CONTRIBUTING.md SECURITY.md
+recursive-include docs *.md
 include bin/task-inbox bin/build-release
 include templates/task-inbox.yml
 include test/*test.py
